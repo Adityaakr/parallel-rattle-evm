@@ -1,0 +1,10 @@
+[package]
+name = "parallel-rattle-evm"
+version = "0.1.0"
+edition = "2021"
+description = "Formally verified EIP-7928 parallel Ethereum execution engine with Rattle & AnTT proofs"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[dev-dependencies]
