@@ -1,0 +1,258 @@
+-- Ordered access-list preceding-change lookup (`Accesses.antt`)
+--
+-- Proves soundness, completeness, maximality, and step-update semantics for
+-- EIP-7928 Block-Level Access List preceding-change lookups
+-- (corresponding to `src/accesses.rs` and `rattle/src/accesses.rt`).
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A single state change entry `(block_access_index, post_value)`.
+pub record Change (V : Type 0) : Type 0 where
+  pub idx : ℕ
+  pub val : V
+
+-- Constructive membership witness in a list.
+pub data InList (A : Type 0) : A → List A → Type 0 where
+  in_here : (x : A) (xs : List A) → InList A x (x ∷ xs)
+  in_there : (x y : A) (xs : List A) → InList A x xs → InList A x (y ∷ xs)
+
+-- Strictly ascending list of changes whose indices are all `>= lo`.
+pub data SortedFrom (V : Type 0) : ℕ → List (Change V) → Type 0 where
+  sf_nil : (lo : ℕ) → SortedFrom V lo []
+  sf_cons :
+      (lo : ℕ) (c : Change V) (xs : List (Change V))
+      → lo ≤ c.idx → SortedFrom V (suc c.idx) xs → SortedFrom V lo (c ∷ xs)
+
+-- Canonical EIP-7928 strictly sorted change list invariant.
+abbrev pub StrictlySorted : {V : Type 0} → List (Change V) → Type 0
+StrictlySorted {V} xs = SortedFrom V 0 xs
+
+-- Latest change strictly preceding `t`.
+abbrev pub latest_preceding : {V : Type 0} → List (Change V) → ℕ → Option (Change V)
+latest_preceding [] t = none
+latest_preceding (c ∷ xs) t =
+  cond (ltb c.idx t)
+    (Option-elim (latest_preceding xs t) (some c) some)
+    none
+
+-- Value extracted from `latest_preceding`.
+abbrev pub latest_preceding_val : {V : Type 0} → List (Change V) → ℕ → Option V
+latest_preceding_val xs t = Option-elim (latest_preceding xs t) none (λ c. some c.val)
+
+-- Exact-index lookup: returns the value written at `block_access_index == t`.
+abbrev pub change_at : {V : Type 0} → List (Change V) → ℕ → Option V
+change_at [] t = none
+change_at (c ∷ xs) t = cond (eqb c.idx t) (some c.val) (change_at xs t)
+
+-- Helper: lowering the lower bound preserves `SortedFrom`.
+pub sorted_from_mono :
+    {V : Type 0} (a b : ℕ) → a ≤ b → (xs : List (Change V)) → SortedFrom V b xs → SortedFrom V a xs
+sorted_from_mono a b le [] (sf_nil _) = sf_nil a
+sorted_from_mono a b le (c ∷ xs) (sf_cons _ _ _ hle htail) =
+  sf_cons a c xs omega htail
+
+-- Every element of a `SortedFrom V lo xs` list has `lo <= elem.idx`.
+pub sorted_from_all_ge :
+    {V : Type 0} (lo : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → (d : Change V) → InList (Change V) d xs → lo ≤ d.idx
+sorted_from_all_ge lo [] _ d m = elim m [ ]
+sorted_from_all_ge lo (c ∷ xs) (sf_cons _ _ _ hle htail) _ (in_here _ _) = hle
+sorted_from_all_ge lo (c ∷ xs) (sf_cons _ _ _ hle htail) d (in_there _ _ _ mtail) =
+  let h : suc c.idx ≤ d.idx = sorted_from_all_ge (suc c.idx) xs htail d mtail in
+  omega
+
+-- If `t <= lo` and `xs` is `SortedFrom V lo`, no change precedes `t`.
+pub latest_preceding_none_of_le :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs → t ≤ lo → latest_preceding xs t ≡ none
+latest_preceding_none_of_le lo t [] (sf_nil _) h = refl
+latest_preceding_none_of_le lo t (c ∷ xs) (sf_cons _ _ _ hle htail) h =
+  let f : ltb c.idx t ≡ false = (ltb-eq-false_iff c.idx t).1 omega in
+  rw f refl
+
+-- Before step `0`, no natural index can satisfy `idx < 0`.
+pub latest_preceding_zero :
+    {V : Type 0} (xs : List (Change V)) → latest_preceding xs 0 ≡ none
+latest_preceding_zero [] = refl
+latest_preceding_zero (c ∷ xs) =
+  let f : ltb c.idx 0 ≡ false = (ltb-eq-false_iff c.idx 0).1 omega in
+  rw f refl
+
+-- If `t < lo` and `xs` is `SortedFrom V lo`, `change_at xs t` is `none`.
+pub change_at_none_of_lt :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs → t < lo → change_at xs t ≡ none
+change_at_none_of_lt lo t [] (sf_nil _) h = refl
+change_at_none_of_lt lo t (c ∷ xs) (sf_cons _ _ _ hle htail) h =
+  let ne : c.idx ≢ t = λ eq. omega in
+  let f : eqb c.idx t ≡ false = (eqb-eq-false_iff c.idx t).1 ne in
+  rw f (change_at_none_of_lt (suc c.idx) t xs htail omega)
+
+opt_elim_some_ne_none :
+    {V : Type 0} (o : Option (Change V)) (x : Change V) → Option-elim o (some x) some ≡ none → ⊥
+unfolding Option-elim
+opt_elim_some_ne_none none x p = grind p
+opt_elim_some_ne_none (some y) x p = grind p
+
+-- Completeness of `none`: if `latest_preceding xs t == none`, every element in `xs` has `t <= d.idx`.
+pub latest_preceding_none_implies_all_ge :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → latest_preceding xs t ≡ none → (d : Change V) → InList (Change V) d xs → t ≤ d.idx
+latest_preceding_none_implies_all_ge lo t [] _ eq d m = elim m [ ]
+latest_preceding_none_implies_all_ge lo t (c ∷ xs) (sf_cons _ _ _ hle htail) eq _ (in_here _ _) =
+  let cases : (c.idx < t) ⊎ (t ≤ c.idx) = omega in
+  elim cases
+    [ inl lt ↦
+        let tr : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 lt in
+        let eq1 : Option-elim (latest_preceding xs t) (some c) some ≡ none =
+              sym (ap (λ b. cond b (Option-elim (latest_preceding xs t) (some c) some) none) tr) ∙ eq in
+        absurd (opt_elim_some_ne_none (latest_preceding xs t) c eq1)
+    | inr ge ↦ ge
+    ]
+latest_preceding_none_implies_all_ge lo t (c ∷ xs) (sf_cons _ _ _ hle htail) eq d (in_there _ _ _ mtail) =
+  let cases : (c.idx < t) ⊎ (t ≤ c.idx) = omega in
+  elim cases
+    [ inl lt ↦
+        let tr : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 lt in
+        let eq1 : Option-elim (latest_preceding xs t) (some c) some ≡ none =
+              sym (ap (λ b. cond b (Option-elim (latest_preceding xs t) (some c) some) none) tr) ∙ eq in
+        absurd (opt_elim_some_ne_none (latest_preceding xs t) c eq1)
+    | inr ge ↦
+        let ht : suc c.idx ≤ d.idx = sorted_from_all_ge (suc c.idx) xs htail d mtail in
+        omega
+    ]
+
+-- Helper: `some` is injective on `Option (Change V)`.
+some_inj : {V : Type 0} {a b : Change V} → some a ≡ some b → a ≡ b
+some_inj p = grind p
+
+-- Theorem 1 (Soundness & Maximality of Preceding Lookup):
+-- Whenever `latest_preceding xs t == some r` on a strictly sorted list `xs`:
+--   1. `r.idx < t`
+--   2. `InList (Change V) r xs`
+--   3. For every `d` in `xs` with `d.idx < t`, `d.idx <= r.idx` (latest preceding!)
+pub latest_preceding_some_spec :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → (r : Change V) → latest_preceding xs t ≡ some r
+    → (r.idx < t) × (InList (Change V) r xs) × ((d : Change V) → InList (Change V) d xs → d.idx < t → d.idx ≤ r.idx)
+unfolding Option-elim
+latest_preceding_some_spec lo t [] (sf_nil _) r eq = absurd (grind eq)
+latest_preceding_some_spec {V} lo t (c ∷ xs) (sf_cons _ _ _ hle htail) r eq =
+  let cases : (c.idx < t) ⊎ (t ≤ c.idx) = omega in
+  elim cases
+    [ inl lt ↦
+        let tr : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 lt in
+        let eq1 : Option-elim (latest_preceding xs t) (some c) some ≡ some r =
+              sym (ap (λ b. cond b (Option-elim (latest_preceding xs t) (some c) some) none) tr) ∙ eq in
+        go (latest_preceding xs t) refl eq1 lt
+          (λ w hw. latest_preceding_some_spec (suc c.idx) t xs htail w hw)
+    | inr ge ↦
+        let f : ltb c.idx t ≡ false = (ltb-eq-false_iff c.idx t).1 ge in
+        let eq1 : none ≡ some r =
+              sym (ap (λ b. cond b (Option-elim (latest_preceding xs t) (some c) some) none) f) ∙ eq in
+        absurd (grind eq1)
+    ]
+  where
+    max_none :
+        latest_preceding xs t ≡ none
+        → (d : Change V) → InList (Change V) d (c ∷ xs) → d.idx < t → d.idx ≤ c.idx
+    max_none _ _ (in_here _ _) _ = omega
+    max_none hnone d (in_there _ _ _ mtail) hdlt =
+      let hge : t ≤ d.idx =
+            latest_preceding_none_implies_all_ge (suc c.idx) t xs htail hnone d mtail in
+      absurd omega
+
+    max_some :
+        (w : Change V) → suc c.idx ≤ w.idx
+        → ((d : Change V) → InList (Change V) d xs → d.idx < t → d.idx ≤ w.idx)
+        → (d : Change V) → InList (Change V) d (c ∷ xs) → d.idx < t → d.idx ≤ w.idx
+    max_some w hwge _ _ (in_here _ _) _ = omega
+    max_some w _ hrec d (in_there _ _ _ mtail) hdlt = hrec d mtail hdlt
+
+    go :
+        (o : Option (Change V))
+        → latest_preceding xs t ≡ o
+        → Option-elim o (some c) some ≡ some r
+        → c.idx < t
+        → ((w : Change V) → latest_preceding xs t ≡ some w
+            → (w.idx < t) × (InList (Change V) w xs) × ((d : Change V) → InList (Change V) d xs → d.idx < t → d.idx ≤ w.idx))
+        → (r.idx < t) × (InList (Change V) r (c ∷ xs)) × ((d : Change V) → InList (Change V) d (c ∷ xs) → d.idx < t → d.idx ≤ r.idx)
+    go none hnone hsome hlt _ =
+      let eqrc : c ≡ r = some_inj hsome in
+      ( subst (λ x. x.idx < t) eqrc hlt
+      , subst (λ x. InList (Change V) x (c ∷ xs)) eqrc (in_here c xs)
+      , λ d md hdlt. subst (λ x. d.idx ≤ x.idx) eqrc (max_none hnone d md hdlt)
+      )
+    go (some w) hsome_tail hsome _ ih =
+      let eqwr : w ≡ r = some_inj hsome in
+      let rec = ih w hsome_tail in
+      let w_ge : suc c.idx ≤ w.idx = sorted_from_all_ge (suc c.idx) xs htail w rec.1 in
+      ( subst (λ x. x.idx < t) eqwr rec.0
+      , subst (λ x. InList (Change V) x (c ∷ xs)) eqwr (in_there w c xs rec.1)
+      , λ d md hdlt. subst (λ x. d.idx ≤ x.idx) eqwr (max_some w w_ge rec.2 d md hdlt)
+      )
+
+-- Helper: `Option-elim` distributes over `latest_preceding_val` fallback.
+opt_val_fallback :
+    {V : Type 0} (o : Option (Change V)) (c : Change V)
+    → Option-elim (Option-elim o (some c) some) none (λ x. some x.val)
+      ≡ Option-elim (Option-elim o none (λ x. some x.val)) (some c.val) some
+unfolding Option-elim
+opt_val_fallback none c = refl
+opt_val_fallback (some w) c = refl
+
+opt_val_assoc :
+    {V : Type 0} (a b : Option V) (v : V)
+    → Option-elim (Option-elim a b some) (some v) some
+      ≡ Option-elim a (Option-elim b (some v) some) some
+unfolding Option-elim
+opt_val_assoc none b v = refl
+opt_val_assoc (some x) b v = refl
+
+-- Key Step Lemma (bridges `Accesses` to `Plan` and `Together`):
+-- Advancing the query index from `t` to `suc t` updates `latest_preceding_val`
+-- by `change_at xs t` — taking the new value if `xs` has a change at `t`,
+-- or keeping the previous value otherwise.
+pub latest_preceding_val_step :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → latest_preceding_val xs (suc t)
+      ≡ Option-elim (change_at xs t) (latest_preceding_val xs t) some
+unfolding Option-elim
+latest_preceding_val_step lo t [] (sf_nil _) = refl
+latest_preceding_val_step lo t (c ∷ xs) (sf_cons _ _ _ hle htail) =
+  let cases : (c.idx < t) ⊎ ((c.idx ≡ t) ⊎ (t < c.idx)) = omega in
+  elim cases
+    [ inl lt ↦
+        let tr1 : ltb c.idx (suc t) ≡ true = (ltb-eq-true_iff c.idx (suc t)).1 omega in
+        let tr2 : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 lt in
+        let neq : c.idx ≢ t = λ eq. omega in
+        let feq : eqb c.idx t ≡ false = (eqb-eq-false_iff c.idx t).1 neq in
+        let ih = latest_preceding_val_step (suc c.idx) t xs htail in
+        rw (tr1, tr2, feq)
+          ( opt_val_fallback (latest_preceding xs (suc t)) c
+          ∙ ap (λ o. Option-elim o (some c.val) some) ih
+          ∙ opt_val_assoc (change_at xs t) (latest_preceding_val xs t) c.val
+          ∙ ap (λ o. Option-elim (change_at xs t) o some) (sym (opt_val_fallback (latest_preceding xs t) c))
+          )
+    | inr rest_cases ↦
+        elim rest_cases
+          [ inl eq_ct ↦
+              let tr1 : ltb c.idx (suc t) ≡ true = (ltb-eq-true_iff c.idx (suc t)).1 omega in
+              let teq : eqb c.idx t ≡ true = (eqb-eq-true_iff c.idx t).1 eq_ct in
+              let tail_none : latest_preceding xs (suc t) ≡ none =
+                    latest_preceding_none_of_le (suc c.idx) (suc t) xs htail omega in
+              rw (tr1, teq, tail_none) refl
+          | inr gt ↦
+              let f1 : ltb c.idx (suc t) ≡ false = (ltb-eq-false_iff c.idx (suc t)).1 omega in
+              let f2 : ltb c.idx t ≡ false = (ltb-eq-false_iff c.idx t).1 omega in
+              let neq : c.idx ≢ t = λ eq. omega in
+              let feq : eqb c.idx t ≡ false = (eqb-eq-false_iff c.idx t).1 neq in
+              let tail_at_none : change_at xs t ≡ none =
+                    change_at_none_of_lt (suc c.idx) t xs htail omega in
+              rw (f1, f2, feq, tail_at_none) refl
+          ]
+    ]

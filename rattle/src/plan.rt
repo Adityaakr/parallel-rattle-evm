@@ -1,0 +1,22 @@
+//! Verified EIP-7928 transaction pre-state reconstruction in Rattle.
+//!
+//! Contracts target `proofs/src/Plan.antt` (`reconstruct_zero`, `reconstruct_step`).
+
+#![targets("x86_64-linux")]
+
+use crate::accesses::{latest_preceding, IndexedChange};
+
+/// Reconstruct the pre-state value of a single state location immediately
+/// before `tx_index` by overlaying the latest preceding BAL entry onto `base`.
+#[total]
+pub fn reconstruct_slot(base: u64, changes: &[IndexedChange], tx_index: u64) -> u64
+    requires sorted { specs.StrictlySorted changes.now }
+    ensures exact_prestate {
+        result ≡ specs.reconstruct_slot base changes.now tx_index
+    }
+{
+    match latest_preceding(changes, tx_index) {
+        Some(entry) => entry.value,
+        None => base,
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "parallel_rattle_evm",
+  "mounts": {
+    "std": "../../rattle/antt/lib",
+    "native": "../../rattle/antt/lib/native"
+  },
+  "native-extensions": ["nat"]
+}

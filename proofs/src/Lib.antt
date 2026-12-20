@@ -1,0 +1,5 @@
+-- Root module for the `parallel-rattle-evm` AnTT formal verification suite.
+pub mod Accesses
+pub mod BinarySearch
+pub mod Plan
+pub mod Together

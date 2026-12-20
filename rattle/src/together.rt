@@ -1,0 +1,30 @@
+//! Verified EIP-7928 parallel write-set validation in Rattle.
+//!
+//! Once every transaction `t < n` passes `validate_slot_write` against a strictly
+//! sorted BAL, `proofs/src/Together.antt` (`par_outcome_eq_seq_outcome` and
+//! `par_final_state_eq_seq_final_state`) guarantees exact semantic equivalence
+//! to sequential block execution.
+
+#![targets("x86_64-linux")]
+
+use crate::accesses::{change_at, IndexedChange};
+
+/// Verify that the BAL entry at `tx_index` for a location matches the actual
+/// optional write produced by parallel execution of transaction `tx_index`.
+#[total]
+pub fn validate_slot_write(
+    changes: &[IndexedChange],
+    tx_index: u64,
+    observed_write: Option<u64>,
+) -> bool
+    requires sorted { specs.StrictlySorted changes.now }
+    ensures sound_and_complete {
+        (result ≡ true) ↔ (specs.change_at changes.now tx_index ≡ observed_write)
+    }
+{
+    match (change_at(changes, tx_index), observed_write) {
+        (Some(expected), Some(actual)) => expected == actual,
+        (None, None) => true,
+        _ => false,
+    }
+}

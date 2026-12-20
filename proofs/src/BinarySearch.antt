@@ -1,0 +1,223 @@
+-- O(log n) Binary Search Preceding-Lookup Proof (`BinarySearch.antt`)
+--
+-- Proves that the indexed binary search algorithm (`partition_point` in
+-- `src/accesses.rs` and `rattle/src/accesses.rt`) returns the exact same
+-- `Option (Change V)` as `Accesses.latest_preceding` on every strictly sorted
+-- change list.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, length
+from parallel_rattle_evm.Accesses use
+    Change, SortedFrom, StrictlySorted, latest_preceding, sf_cons, sf_nil
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Index-wise strict monotonicity of a `SortedFrom` list.
+pub sorted_index_mono :
+    {V : Type 0} (lo : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → (i j : ℕ) → i < j
+    → (a b : Change V) → get_elem? xs i ≡ some a → get_elem? xs j ≡ some b
+    → a.idx < b.idx
+sorted_index_mono lo [] (sf_nil _) i j hlt a b ha hb = absurd (grind ha)
+sorted_index_mono lo (c ∷ xs) (sf_cons _ _ _ hle htail) zero zero hlt a b ha hb = absurd omega
+sorted_index_mono {V} lo (c ∷ xs) (sf_cons _ _ _ hle htail) zero (suc j) hlt a b ha hb =
+  let eqca : c ≡ a = grind ha in
+  let hge : suc c.idx ≤ b.idx = get_elem_ge (suc c.idx) xs htail j b hb in
+  subst (λ x. x.idx < b.idx) eqca omega
+  where
+    get_elem_ge :
+        (b0 : ℕ) (ys : List (Change V)) → SortedFrom V b0 ys
+        → (k : ℕ) (x : Change V) → get_elem? ys k ≡ some x → b0 ≤ x.idx
+    get_elem_ge b0 [] (sf_nil _) k x hx = absurd (grind hx)
+    get_elem_ge b0 (y ∷ ys) (sf_cons _ _ _ hy hys) zero x hx =
+      let eqyx : y ≡ x = grind hx in
+      subst (λ z. b0 ≤ z.idx) eqyx hy
+    get_elem_ge b0 (y ∷ ys) (sf_cons _ _ _ hy hys) (suc k) x hx =
+      let h : suc y.idx ≤ x.idx = get_elem_ge (suc y.idx) ys hys k x hx in
+      omega
+sorted_index_mono lo (c ∷ xs) (sf_cons _ _ _ hle htail) (suc i) zero hlt a b ha hb = absurd omega
+sorted_index_mono lo (c ∷ xs) (sf_cons _ _ _ hle htail) (suc i) (suc j) hlt a b ha hb =
+  sorted_index_mono (suc c.idx) xs htail i j omega a b ha hb
+
+-- In-bounds index lookup always yields `some`.
+pub get_elem_in_bounds :
+    {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (x : A) × (get_elem? xs i ≡ some x)
+get_elem_in_bounds [] i h = absurd omega
+get_elem_in_bounds (a ∷ xs) zero h = (a, refl)
+get_elem_in_bounds (a ∷ xs) (suc i) h = get_elem_in_bounds xs i omega
+
+-- Partition-point specification:
+--   `p <= length xs`
+--   all `i < p` have `xs[i].idx < t`
+--   all `p <= i < length xs` have `t <= xs[i].idx`
+pub record PartitionSpec (V : Type 0) (xs : List (Change V)) (t p : ℕ) : Type 0 where
+  pub bound : p ≤ length xs
+  pub left_lt : (i : ℕ) (c : Change V) → i < p → get_elem? xs i ≡ some c → c.idx < t
+  pub right_ge : (i : ℕ) (c : Change V) → p ≤ i → get_elem? xs i ≡ some c → t ≤ c.idx
+
+-- Any index `p` satisfying `PartitionSpec xs t p` determines `latest_preceding xs t` uniquely:
+--   - if `p == 0`, `latest_preceding xs t == none`
+--   - if `p == suc k`, `latest_preceding xs t == get_elem? xs k`
+pub latest_preceding_of_partition :
+    {V : Type 0} (lo t : ℕ) (xs : List (Change V)) → SortedFrom V lo xs
+    → (p : ℕ) → PartitionSpec V xs t p
+    → latest_preceding xs t ≡ elim p [ zero ↦ none | suc k ↦ get_elem? xs k ]
+unfolding Option-elim
+latest_preceding_of_partition lo t [] (sf_nil _) zero spec = refl
+latest_preceding_of_partition lo t [] (sf_nil _) (suc k) spec = absurd (omega spec.bound)
+latest_preceding_of_partition lo t (c ∷ xs) (sf_cons _ _ _ hle htail) zero spec =
+  let hge : t ≤ c.idx = spec.right_ge 0 c omega refl in
+  let f : ltb c.idx t ≡ false = (ltb-eq-false_iff c.idx t).1 hge in
+  rw f refl
+latest_preceding_of_partition {V} lo t (c ∷ xs) (sf_cons _ _ _ hle htail) (suc k) spec =
+  let hlt : c.idx < t = spec.left_lt 0 c omega refl in
+  let tr : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 hlt in
+  let tail_spec : PartitionSpec V xs t k = record {
+        bound = omega spec.bound;
+        left_lt = λ i d hi hd. spec.left_lt (suc i) d omega hd;
+        right_ge = λ i d hi hd. spec.right_ge (suc i) d omega hd;
+      } in
+  let ih = latest_preceding_of_partition (suc c.idx) t xs htail k tail_spec in
+  rw (tr, ih) (finish_tail xs k (omega spec.bound))
+  where
+    finish_tail :
+        (ys : List (Change V)) (k : ℕ) → k ≤ length ys
+        → Option-elim (elim k [ zero ↦ none | suc j ↦ get_elem? ys j ]) (some c) some
+          ≡ get_elem? (c ∷ ys) k
+    finish_tail ys zero _ = refl
+    finish_tail ys (suc j) hle_y =
+      let found = get_elem_in_bounds ys j omega in
+      rw found.1 refl
+
+-- Fuel-indexed binary search loop matching `accesses.rs::latest_preceding_entry`:
+--   while lo < hi {
+--       let mid = lo + (hi - lo) / 2;
+--       if xs[mid].idx < t { lo = mid + 1 } else { hi = mid }
+--   }
+abbrev pub bsearch_loop : {V : Type 0} → ℕ → List (Change V) → ℕ → ℕ → ℕ → ℕ
+bsearch_loop zero xs t lo hi = lo
+bsearch_loop (suc fuel) xs t lo hi =
+  cond (ltb lo hi)
+    (let mid : ℕ = lo + (hi - lo) / 2 in
+     Option-elim (get_elem? xs mid) lo
+       (λ c. cond (ltb c.idx t)
+         (bsearch_loop fuel xs t (suc mid) hi)
+         (bsearch_loop fuel xs t lo mid)))
+    lo
+
+-- O(log n) binary-search preceding lookup (exact functional mirror of `accesses.rs`).
+abbrev pub bsearch_preceding : {V : Type 0} → List (Change V) → ℕ → Option (Change V)
+bsearch_preceding xs t =
+  let p : ℕ = bsearch_loop (length xs) xs t 0 (length xs) in
+  elim p [ zero ↦ none | suc k ↦ get_elem? xs k ]
+
+-- Loop invariant proof: `bsearch_loop` always returns a valid `PartitionSpec`.
+pub bsearch_loop_spec :
+    {V : Type 0} (fuel : ℕ) (xs : List (Change V)) → StrictlySorted xs
+    → (t lo hi : ℕ)
+    → lo ≤ hi → hi ≤ length xs → hi - lo ≤ fuel
+    → ((i : ℕ) (c : Change V) → i < lo → get_elem? xs i ≡ some c → c.idx < t)
+    → ((i : ℕ) (c : Change V) → hi ≤ i → get_elem? xs i ≡ some c → t ≤ c.idx)
+    → PartitionSpec V xs t (bsearch_loop fuel xs t lo hi)
+unfolding Option-elim
+bsearch_loop_spec zero xs hsort t lo hi hlo_hi hhi_len hfuel hleft hright =
+  record {
+    bound = omega;
+    left_lt = hleft;
+    right_ge = λ i c hi_le hc. hright i c omega hc;
+  }
+bsearch_loop_spec {V} (suc fuel) xs hsort t lo hi hlo_hi hhi_len hfuel hleft hright =
+  let cases : (lo < hi) ⊎ (hi ≤ lo) = omega in
+  elim cases
+    [ inl lt_lh ↦
+        let tr : ltb lo hi ≡ true = (ltb-eq-true_iff lo hi).1 lt_lh in
+        let mid : ℕ = lo + (hi - lo) / 2 in
+        let h_lo_le_mid : lo ≤ mid = omega in
+        let h_mid_lt_hi : mid < hi = omega in
+        let found = get_elem_in_bounds xs mid omega in
+        let c : Change V = found.0 in
+        let hmid_eq : get_elem? xs mid ≡ some c = found.1 in
+        let c_cases : (c.idx < t) ⊎ (t ≤ c.idx) = omega in
+        let step_res :
+              PartitionSpec V xs t
+                (cond (ltb c.idx t)
+                  (bsearch_loop fuel xs t (suc mid) hi)
+                  (bsearch_loop fuel xs t lo mid)) =
+              elim c_cases
+                [ inl clt ↦
+                    let ctr : ltb c.idx t ≡ true = (ltb-eq-true_iff c.idx t).1 clt in
+                    let new_left : (i : ℕ) (d : Change V) → i < suc mid → get_elem? xs i ≡ some d → d.idx < t =
+                          λ i d hilt hd.
+                            let icases : (i < mid) ⊎ (i ≡ mid) = omega in
+                            elim icases
+                              [ inl ilt ↦
+                                  let mono : d.idx < c.idx =
+                                        sorted_index_mono 0 xs hsort i mid ilt d c hd hmid_eq in
+                                  omega
+                              | inr ieq ↦
+                                  let hdeq : some d ≡ some c = sym hd ∙ ap (get_elem? xs) ieq ∙ hmid_eq in
+                                  let eqdc : d ≡ c = grind hdeq in
+                                  subst (λ x. x.idx < t) (sym eqdc) clt
+                              ] in
+                    let rec = bsearch_loop_spec fuel xs hsort t (suc mid) hi omega hhi_len omega new_left hright in
+                    subst (λ b. PartitionSpec V xs t (cond b (bsearch_loop fuel xs t (suc mid) hi) (bsearch_loop fuel xs t lo mid)))
+                      (sym ctr) rec
+                | inr cge ↦
+                    let cf : ltb c.idx t ≡ false = (ltb-eq-false_iff c.idx t).1 cge in
+                    let new_right : (i : ℕ) (d : Change V) → mid ≤ i → get_elem? xs i ≡ some d → t ≤ d.idx =
+                          λ i d hige hd.
+                            let icases : (mid < i) ⊎ (mid ≡ i) = omega in
+                            elim icases
+                              [ inl igt ↦
+                                  let mono : c.idx < d.idx =
+                                        sorted_index_mono 0 xs hsort mid i igt c d hmid_eq hd in
+                                  omega
+                              | inr ieq ↦
+                                  let hdeq : some c ≡ some d = sym hmid_eq ∙ ap (get_elem? xs) ieq ∙ hd in
+                                  let eqcd : c ≡ d = grind hdeq in
+                                  subst (λ x. t ≤ x.idx) eqcd cge
+                              ] in
+                    let rec = bsearch_loop_spec fuel xs hsort t lo mid omega omega omega hleft new_right in
+                    subst (λ b. PartitionSpec V xs t (cond b (bsearch_loop fuel xs t (suc mid) hi) (bsearch_loop fuel xs t lo mid)))
+                      (sym cf) rec
+                ] in
+        let eq_branch :
+              bsearch_loop (suc fuel) xs t lo hi
+              ≡ cond (ltb c.idx t)
+                  (bsearch_loop fuel xs t (suc mid) hi)
+                  (bsearch_loop fuel xs t lo mid) =
+              rw (tr, hmid_eq) refl in
+        subst (λ r. PartitionSpec V xs t r) (sym eq_branch) step_res
+    | inr ge_hl ↦
+        let f : ltb lo hi ≡ false = (ltb-eq-false_iff lo hi).1 ge_hl in
+        let eq_lo : bsearch_loop (suc fuel) xs t lo hi ≡ lo = rw f refl in
+        let spec_lo : PartitionSpec V xs t lo = record {
+              bound = omega;
+              left_lt = hleft;
+              right_ge = λ i c hi_le hc. hright i c omega hc;
+            } in
+        subst (λ r. PartitionSpec V xs t r) (sym eq_lo) spec_lo
+    ]
+
+-- Theorem 1b (Binary Search Preceding-Lookup Equivalence):
+-- On every strictly sorted EIP-7928 change list `xs`, the O(log n) binary search
+-- `bsearch_preceding xs t` produces the EXACT same result as `latest_preceding xs t`.
+pub bsearch_eq_latest_preceding :
+    {V : Type 0} (xs : List (Change V)) → StrictlySorted xs → (t : ℕ)
+    → bsearch_preceding xs t ≡ latest_preceding xs t
+bsearch_eq_latest_preceding {V} xs hsort t =
+  let spec : PartitionSpec V xs t (bsearch_loop (length xs) xs t 0 (length xs)) =
+        bsearch_loop_spec (length xs) xs hsort t 0 (length xs) omega omega omega
+          (λ i c hi _. absurd omega)
+          (λ i c hge hc. absurd (out_of_bounds_none xs i hge c hc)) in
+  sym (latest_preceding_of_partition 0 t xs hsort (bsearch_loop (length xs) xs t 0 (length xs)) spec)
+  where
+    out_of_bounds_none :
+        (ys : List (Change V)) (i : ℕ) → length ys ≤ i → (c : Change V) → get_elem? ys i ≡ some c → ⊥
+    out_of_bounds_none [] i _ c hc = grind hc
+    out_of_bounds_none (y ∷ ys) zero hge c hc = absurd omega
+    out_of_bounds_none (y ∷ ys) (suc i) hge c hc = out_of_bounds_none ys i omega c hc

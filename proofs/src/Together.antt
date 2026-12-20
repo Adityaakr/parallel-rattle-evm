@@ -1,0 +1,140 @@
+-- Parallel vs. Sequential Ethereum Execution Equivalence (`Together.antt`)
+--
+-- Proves that EIP-7928 validated parallel execution produces the exact same
+-- per-transaction outcomes (receipts + write sets) and final post-block world
+-- state as sequential execution, for ANY deterministic transaction execution
+-- function `exec : State -> Tx -> Outcome`.
+-- (Corresponds to `src/together.rs` and `rattle/src/together.rt`.)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from parallel_rattle_evm.Plan use
+    BAL, BALSorted, State, WriteSet, apply_writes, bal_writes_at, reconstruct, reconstruct_step,
+    reconstruct_zero
+from std.Path use ap, fun_ext, ◌∙◌, ◌≡◌
+
+-- Result of executing a single transaction: receipt + state write set.
+pub record Outcome (Loc Val Receipt : Type 0) : Type 0 where
+  pub receipt : Receipt
+  pub writes : WriteSet Loc Val
+
+-- Any deterministic transaction execution semantics (covers ETH transfers,
+-- gas accounting, SLOAD/SSTORE, contract creation, calls, reverts, etc.).
+abbrev pub ExecFn : Type 0 → Type 0 → Type 0 → Type 0 → Type 0
+ExecFn Loc Val Tx Receipt = State Loc Val → Tx → Outcome Loc Val Receipt
+
+-- Sequential block execution: `seq_state exec s0 txs t` is the world state
+-- immediately before transaction `t` (so `seq_state exec s0 txs n` is the
+-- final post-block state after executing transactions `0 .. n-1`).
+abbrev pub seq_state :
+    {Loc Val Tx Receipt : Type 0}
+    → ExecFn Loc Val Tx Receipt → State Loc Val → (ℕ → Tx) → ℕ → State Loc Val
+seq_state exec s0 txs zero = s0
+seq_state exec s0 txs (suc t) =
+  let st = seq_state exec s0 txs t in
+  apply_writes st (exec st (txs t)).writes
+
+-- Sequential outcome of transaction `t`.
+abbrev pub seq_outcome :
+    {Loc Val Tx Receipt : Type 0}
+    → ExecFn Loc Val Tx Receipt → State Loc Val → (ℕ → Tx) → ℕ → Outcome Loc Val Receipt
+seq_outcome exec s0 txs t = exec (seq_state exec s0 txs t) (txs t)
+
+-- Parallel outcome of transaction `t`: executes directly against the
+-- EIP-7928 reconstructed pre-state `reconstruct s0 bal t`.
+abbrev pub par_outcome :
+    {Loc Val Tx Receipt : Type 0}
+    → ExecFn Loc Val Tx Receipt → State Loc Val → BAL Loc Val → (ℕ → Tx) → ℕ
+    → Outcome Loc Val Receipt
+par_outcome exec s0 bal txs t = exec (reconstruct s0 bal t) (txs t)
+
+-- EIP-7928 Parallel Execution Validation Certificate:
+--   1. `sorted`: Every location's access list in `bal` is strictly ascending.
+--   2. `writes_match`: For every transaction `t < n`, the BAL entries recorded at
+--      index `t` match the parallel transaction's actual writes one-for-one
+--      (write soundness + write completeness / no phantom writes).
+pub record ParValidated
+    (Loc Val Tx Receipt : Type 0)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (txs : ℕ → Tx)
+    (n : ℕ) : Type 0 where
+  pub sorted : BALSorted bal
+  pub writes_match :
+      (t : ℕ) → t < n → (loc : Loc)
+      → bal_writes_at bal t loc ≡ (par_outcome exec s0 bal txs t).writes loc
+
+-- Main Inductive Theorem 3a (Pre-State Equivalence):
+-- Under validated parallel execution, the EIP-7928 reconstructed pre-state
+-- before EVERY transaction `t <= n` equals the sequential world state before `t`.
+pub par_prestate_eq_seq_state :
+    {Loc Val Tx Receipt : Type 0}
+    (exec : ExecFn Loc Val Tx Receipt)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ParValidated Loc Val Tx Receipt exec s0 bal txs n
+    → (t : ℕ) → t ≤ n
+    → reconstruct s0 bal t ≡ seq_state exec s0 txs t
+par_prestate_eq_seq_state exec s0 bal txs n val zero _ =
+  reconstruct_zero s0 bal
+par_prestate_eq_seq_state exec s0 bal txs n val (suc k) hle =
+  let ih : reconstruct s0 bal k ≡ seq_state exec s0 txs k =
+        par_prestate_eq_seq_state exec s0 bal txs n val k omega in
+  let step_bal :
+        reconstruct s0 bal (suc k)
+        ≡ apply_writes (reconstruct s0 bal k) (bal_writes_at bal k) =
+        reconstruct_step s0 bal val.sorted k in
+  let step_writes :
+        bal_writes_at bal k ≡ (exec (reconstruct s0 bal k) (txs k)).writes =
+        fun_ext (val.writes_match k omega) in
+  step_bal
+  ∙ ap (apply_writes (reconstruct s0 bal k)) step_writes
+  ∙ ap (λ s. apply_writes s (exec s (txs k)).writes) ih
+
+-- Theorem 3b (Per-Transaction Outcome Equivalence):
+-- Every transaction `t < n` executed in parallel against its EIP-7928 pre-state
+-- produces the exact same Outcome (receipt + write set) as sequential execution.
+pub par_outcome_eq_seq_outcome :
+    {Loc Val Tx Receipt : Type 0}
+    (exec : ExecFn Loc Val Tx Receipt)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ParValidated Loc Val Tx Receipt exec s0 bal txs n
+    → (t : ℕ) → t < n
+    → par_outcome exec s0 bal txs t ≡ seq_outcome exec s0 txs t
+par_outcome_eq_seq_outcome exec s0 bal txs n val t hlt =
+  ap (λ s. exec s (txs t)) (par_prestate_eq_seq_state exec s0 bal txs n val t omega)
+
+-- Theorem 3c (Per-Transaction Receipt Equivalence):
+-- Every transaction `t < n` produces the exact same receipt (status, gas, return data).
+pub par_receipt_eq_seq_receipt :
+    {Loc Val Tx Receipt : Type 0}
+    (exec : ExecFn Loc Val Tx Receipt)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ParValidated Loc Val Tx Receipt exec s0 bal txs n
+    → (t : ℕ) → t < n
+    → (par_outcome exec s0 bal txs t).receipt ≡ (seq_outcome exec s0 txs t).receipt
+par_receipt_eq_seq_receipt exec s0 bal txs n val t hlt =
+  ap (λ o. o.receipt) (par_outcome_eq_seq_outcome exec s0 bal txs n val t hlt)
+
+-- Theorem 3d (Final Post-Block State Equivalence):
+-- The final post-block world state reconstructed directly from `(s0, bal)` at `n`
+-- equals the final world state produced by sequential execution of all `n` transactions.
+pub par_final_state_eq_seq_final_state :
+    {Loc Val Tx Receipt : Type 0}
+    (exec : ExecFn Loc Val Tx Receipt)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ParValidated Loc Val Tx Receipt exec s0 bal txs n
+    → reconstruct s0 bal n ≡ seq_state exec s0 txs n
+par_final_state_eq_seq_final_state exec s0 bal txs n val =
+  par_prestate_eq_seq_state exec s0 bal txs n val n omega

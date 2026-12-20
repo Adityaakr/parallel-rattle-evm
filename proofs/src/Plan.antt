@@ -1,0 +1,81 @@
+-- EIP-7928 transaction pre-state reconstruction (`Plan.antt`)
+--
+-- Models Ethereum world state, Block-Level Access Lists, write-set application,
+-- and pre-state reconstruction (`reconstruct`), proving that advancing the
+-- reconstructed pre-state from `t` to `suc t` is exact write-set application of
+-- the BAL entries at index `t`.
+-- (Corresponds to `src/plan.rs` and `rattle/src/plan.rt`.)
+
+from Prim.Native.Nat use suc, ℕ
+from parallel_rattle_evm.Accesses use
+    Change, StrictlySorted, change_at, latest_preceding_val,
+    latest_preceding_val_step, latest_preceding_zero
+from std.List use List
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- Generalized Ethereum state: maps any state location (account field or storage slot) to its value.
+abbrev pub State : Type 0 → Type 0 → Type 0
+State Loc Val = Loc → Val
+
+-- Generalized EIP-7928 Block-Level Access List: for each location, an ordered list of indexed changes.
+abbrev pub BAL : Type 0 → Type 0 → Type 0
+BAL Loc Val = Loc → List (Change Val)
+
+-- Per-transaction write set: maps each location to `some new_val` if written, or `none` if untouched.
+abbrev pub WriteSet : Type 0 → Type 0 → Type 0
+WriteSet Loc Val = Loc → Option Val
+
+-- Canonical BAL ordering invariant: every location's change list is strictly sorted by index.
+abbrev pub BALSorted : {Loc Val : Type 0} → BAL Loc Val → Type 0
+BALSorted {Loc} bal = (loc : Loc) → StrictlySorted (bal loc)
+
+-- Apply a single transaction's write set onto a state.
+abbrev pub apply_writes :
+    {Loc Val : Type 0} → State Loc Val → WriteSet Loc Val → State Loc Val
+apply_writes s w loc = Option-elim (w loc) (s loc) (λ v. v)
+
+-- Extract the write set recorded by `bal` at exact `block_access_index == t`.
+abbrev pub bal_writes_at :
+    {Loc Val : Type 0} → BAL Loc Val → ℕ → WriteSet Loc Val
+bal_writes_at bal t loc = change_at (bal loc) t
+
+-- Reconstruct the pre-state immediately before transaction `t` from `(s0, bal)`
+-- using `Accesses.latest_preceding_val` (no dependency on executing `0 .. t-1`).
+abbrev pub reconstruct :
+    {Loc Val : Type 0} → State Loc Val → BAL Loc Val → ℕ → State Loc Val
+reconstruct s0 bal t loc = Option-elim (latest_preceding_val (bal loc) t) (s0 loc) (λ v. v)
+
+-- Helper: `Option-elim` composition for state overlays.
+opt_apply_compose :
+    {Val : Type 0} (w prev : Option Val) (base : Val)
+    → Option-elim (Option-elim w prev some) base (λ v. v)
+      ≡ Option-elim w (Option-elim prev base (λ v. v)) (λ v. v)
+unfolding Option-elim
+opt_apply_compose none prev base = refl
+opt_apply_compose (some x) prev base = refl
+
+-- Lemma 2a: Before step `0`, reconstructed pre-state is identically the initial state `s0`.
+pub reconstruct_zero :
+    {Loc Val : Type 0} (s0 : State Loc Val) (bal : BAL Loc Val)
+    → reconstruct s0 bal 0 ≡ s0
+unfolding Option-elim
+reconstruct_zero s0 bal =
+  fun_ext (λ loc.
+    ap (λ o. Option-elim (Option-elim o none (λ c. some c.val)) (s0 loc) (λ v. v))
+       (latest_preceding_zero (bal loc)))
+
+-- Theorem 2 (Pre-State Step Reconstruction):
+-- For any strictly sorted BAL and any step `t`, reconstructing the state before
+-- `suc t` produces the exact same state as applying `bal_writes_at bal t` onto
+-- the reconstructed state before `t`.
+pub reconstruct_step :
+    {Loc Val : Type 0} (s0 : State Loc Val) (bal : BAL Loc Val)
+    → BALSorted bal → (t : ℕ)
+    → reconstruct s0 bal (suc t) ≡ apply_writes (reconstruct s0 bal t) (bal_writes_at bal t)
+unfolding Option-elim
+reconstruct_step s0 bal hsorted t =
+  fun_ext (λ loc.
+    ap (λ o. Option-elim o (s0 loc) (λ v. v))
+       (latest_preceding_val_step 0 t (bal loc) (hsorted loc))
+    ∙ opt_apply_compose (change_at (bal loc) t) (latest_preceding_val (bal loc) t) (s0 loc))
