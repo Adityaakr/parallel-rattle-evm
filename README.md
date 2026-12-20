@@ -11,8 +11,8 @@
 This repository combines:
 
 1. **A runnable, zero-dependency Rust EIP-7928 parallel execution engine** (`src/accesses.rs`, `src/plan.rs`, `src/together.rs`, `src/bal.rs`, `src/evm.rs`) with real multi-threaded execution (`std::thread::scope`), a deterministic stack-based mini-EVM, canonical BAL validation, adversarial tampering tests, and a parallel speedup benchmark.
-2. **A complete, machine-checked formal verification suite in AnTT** (`proofs/src/` — the proof assistant powering [Anthropic's Rattle](https://github.com/anthropics/rattle)), verified by `antt check --no-cache` with **47/47 declarations admitted, 0 rejected, 0 holes, and 0 axioms**.
-3. **Contract-annotated Rattle (`.rt`) modules** (`rattle/src/`) mirroring the verified core with `requires` / `ensures` clauses for x86-64 Linux Bazel verification under Rattle.
+2. **A complete, machine-checked formal verification suite in AnTT** (`proofs/src/` — the proof assistant powering [Anthropic's Rattle](https://github.com/anthropics/rattle)), verified by `antt check --no-cache` with **57/57 declarations admitted, 0 rejected, 0 holes, and 0 axioms**.
+3. **Full Bazel Rattle (`.rt`) workspace** (`rattle/MODULE.bazel`, `rattle/BUILD.bazel`, `rattle/src/*.rt`, `rattle/specs/Lib.antt`, `rattle/proofs/*.antt`) configured to compile and verify a standalone x86-64 Linux ELF binary (`//:parallel_rattle_evm_elf`).
 
 ---
 
@@ -67,6 +67,7 @@ Every theorem below is checked directly by AnTT's kernel (`antt check --no-cache
 | `Together.antt` | `par_outcome_eq_seq_outcome` | For every `t < n`, `par_outcome exec s0 bal txs t ≡ seq_outcome exec s0 txs t` (identical receipts and write sets). |
 | `Together.antt` | `par_receipt_eq_seq_receipt` | For every `t < n`, parallel and sequential receipts are equal. |
 | `Together.antt` | `par_final_state_eq_seq_final_state` | Executionless final state reconstruction `reconstruct s0 bal n` equals the sequential post-block state `seq_state exec s0 txs n`. |
+| `Lifecycle.antt` | `lifecycle_tx_outcome_eq`, `lifecycle_final_state_eq` | Full 3-phase EIP-7928 lifecycle (`0` pre-exec system calls + `1..=n` parallel transactions + `n+1` post-exec withdrawals) produces identical per-tx outcomes and final post-withdrawal state as sequential execution. |
 
 ### Verification Output (`antt check --no-cache`)
 
@@ -76,7 +77,8 @@ proofs/src/BinarySearch.antt:  8 declaration(s) admitted, 0 rejected, 0 with hol
 proofs/src/Lib.antt:           0 declaration(s) admitted, 0 rejected, 0 with holes
 proofs/src/Plan.antt:         10 declaration(s) admitted, 0 rejected, 0 with holes
 proofs/src/Together.antt:     10 declaration(s) admitted, 0 rejected, 0 with holes
-1 library checked together: 5 module(s), 47 declaration(s) admitted, 0 not, in 0.49 s
+proofs/src/Lifecycle.antt:    10 declaration(s) admitted, 0 rejected, 0 with holes
+1 library checked together: 6 module(s), 57 declaration(s) admitted, 0 not, in 0.50 s
 ```
 
 ---
@@ -114,6 +116,15 @@ Clone [`anthropics/rattle`](https://github.com/anthropics/rattle), build `antt` 
 ./scripts/verify-proofs.sh /path/to/rattle/antt
 ```
 
+### 4. Compile Verified x86-64 Linux ELF Binary (Bazel + Rattle)
+
+On an **x86-64 Linux (AVX2)** host with Bazel/Bazelisk and a bootstrapped checkout of `anthropics/rattle`:
+
+```bash
+./scripts/build-rattle-elf.sh /path/to/anthropics/rattle
+# Builds and runs rattle/bazel-bin/parallel_rattle_evm_elf (+ .verdict certificate)
+```
+
 ---
 
 ## Roadmap
@@ -122,8 +133,8 @@ Clone [`anthropics/rattle`](https://github.com/anthropics/rattle), build `antt` 
 - [x] Binary-search preceding-change lookup + exhaustive tests (`src/accesses.rs`)
 - [x] Pre-state & executionless final-state reconstruction (`src/plan.rs`)
 - [x] Multi-threaded parallel block execution + strict read/write BAL validator (`src/together.rs`)
-- [x] Machine-checked AnTT proofs covering `Accesses`, `BinarySearch`, `Plan`, and `Together` (`proofs/src/`)
-- [x] Rattle `.rt` contracts (`rattle/src/`)
-- [ ] Full Bazel end-to-end Rattle compilation to verified x86-64 Linux ELF binary
-- [ ] EIP-7928 RLP/SSZ encoding & `block_access_list_hash` Keccak-256 verification
-- [ ] System call indices (`0` pre-execution & `n+1` post-execution withdrawals) in the Rust demo
+- [x] EIP-7928 RLP/SSZ encoding, SHA-256 SSZ `hash_tree_root`, and Keccak-256 `block_access_list_hash` verification (`src/crypto.rs`, `src/encoding.rs`)
+- [x] System call indices (`0` pre-execution EIP-4788/EIP-2935 & `n+1` post-execution EIP-4895 withdrawals) in the Rust engine, CLI demo, web UI, and formal proofs (`src/system_calls.rs`, `proofs/src/Lifecycle.antt`)
+- [x] Machine-checked AnTT proofs covering `Accesses`, `BinarySearch`, `Plan`, `Together`, and `Lifecycle` — 57/57 declarations admitted (`proofs/src/`)
+- [x] Full Bazel Rattle workspace (`rattle/MODULE.bazel`, `rattle/BUILD.bazel`, `rattle/src/main.rt`, `rattle/specs/`, `rattle/proofs/`, `scripts/build-rattle-elf.sh`) for verified x86-64 Linux ELF builds
+- [x] Interactive Excalidraw-style web workbench (`web/index.html`, `src/bin/web.rs`) & GitHub Actions CI (`.github/workflows/ci.yml`)

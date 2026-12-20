@@ -5,10 +5,14 @@ use std::time::Instant;
 
 use crate::accesses::latest_preceding_entry;
 use crate::bal::{IndexedChange, SlotChanges};
+use crate::encoding::{decode_bal_rlp, encode_bal_rlp};
 use crate::evm::{create_address, op};
+use crate::system_calls::{
+    SystemCallContext, Withdrawal, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
+};
 use crate::together::{
-    encode_u64_arg, execute_block_parallel, execute_block_sequential, summarize_bal,
-    ParallelValidationError,
+    encode_u64_arg, execute_block_parallel, execute_block_sequential, execute_full_block_parallel,
+    execute_full_block_sequential, summarize_bal, ParallelValidationError,
 };
 use crate::types::{AccountState, Address, BlockEnv, SlotKey, Transaction, WorldState};
 
@@ -166,6 +170,9 @@ fn addr_label(addr: Address, deployed: Option<Address>) -> String {
         return format!("DeployedCounter ({:?})", addr);
     }
     match addr {
+        a if a == BEACON_ROOTS_ADDRESS => "EIP-4788 BeaconRoots (0xac02)".to_string(),
+        a if a == HISTORY_STORAGE_ADDRESS => "EIP-2935 BlockHistory (0x2935)".to_string(),
+        a if a == Address::from_u64(0xA001) => "Validator #99 (0xa001)".to_string(),
         a if a == Address::from_u64(1) => "Alice (0x0001)".to_string(),
         a if a == Address::from_u64(2) => "Bob (0x0002)".to_string(),
         a if a == Address::from_u64(3) => "Carol (0x0003)".to_string(),
@@ -184,10 +191,11 @@ fn slot_num(slot: SlotKey) -> u64 {
 
 /// Run an interactive EIP-7928 block scenario with optional adversarial BAL tampering.
 pub fn handle_run_block(body: &str) -> String {
-    let scenario = parse_json_str(body, "scenario").unwrap_or_else(|| "defi".to_string());
+    let scenario = parse_json_str(body, "scenario").unwrap_or_else(|| "lifecycle".to_string());
     let attack = parse_json_str(body, "attack").unwrap_or_else(|| "none".to_string());
     let threads = parse_json_u64(body, "threads").unwrap_or(4).clamp(1, 16) as usize;
     let query_tx = parse_json_u64(body, "query_tx").unwrap_or(5);
+    let is_lifecycle = scenario == "lifecycle";
 
     let env = BlockEnv {
         number: 22_000_000,
@@ -375,13 +383,55 @@ pub fn handle_run_block(body: &str) -> String {
         ]
     };
 
+    let validator_addr = Address::from_u64(0xA001);
+    let sys_ctx = SystemCallContext {
+        block_number: env.number,
+        timestamp: 1_766_000_012,
+        parent_beacon_block_root: 0xDEAD_BEEF_CAFE_BABEu128,
+        parent_block_hash: 0x1234_5678_9ABC_DEF0u128,
+        withdrawals: vec![
+            Withdrawal {
+                index: 100,
+                validator_index: 42,
+                address: alice,
+                amount_gwei: 32_000,
+            },
+            Withdrawal {
+                index: 101,
+                validator_index: 99,
+                address: validator_addr,
+                amount_gwei: 16_500,
+            },
+        ],
+    };
+
     let t_seq = Instant::now();
-    let seq = execute_block_sequential(&initial_state, &env, &txs);
+    let seq = if is_lifecycle {
+        execute_full_block_sequential(&initial_state, &env, &txs, &sys_ctx)
+    } else {
+        execute_block_sequential(&initial_state, &env, &txs)
+    };
     let seq_us = t_seq.elapsed().as_micros();
+
+    let rlp_roundtrip_ok = decode_bal_rlp(&encode_bal_rlp(&seq.bal))
+        .map(|d| d == seq.bal)
+        .unwrap_or(false);
 
     // Optionally apply an adversarial BAL attack to prove rejection!
     let mut bal_for_par = seq.bal.clone();
+    let mut check_header_hash = false;
     let attack_applied = match attack.as_str() {
+        "header_hash" => {
+            check_header_hash = true;
+            if let Some(acct) = bal_for_par
+                .accounts
+                .iter_mut()
+                .find(|a| !a.storage_changes.is_empty())
+            {
+                acct.storage_changes[0].changes[0].value += 1;
+            }
+            "Tampered BAL byte vs Keccak-256 header block_access_list_hash"
+        }
         "forged_storage" => {
             if let Some(acct) = bal_for_par
                 .accounts
@@ -391,6 +441,24 @@ pub fn handle_run_block(body: &str) -> String {
                 acct.storage_changes[0].changes[0].value += 1;
             }
             "Forged +1 on first storage post-value in BAL"
+        }
+        "forged_withdrawal" => {
+            if let Some(acct) = bal_for_par
+                .accounts
+                .iter_mut()
+                .find(|a| a.address == validator_addr)
+            {
+                if let Some(c) = acct.balance_changes.last_mut() {
+                    c.value += 1;
+                }
+            } else if let Some(acct) = bal_for_par
+                .accounts
+                .iter_mut()
+                .find(|a| !a.balance_changes.is_empty())
+            {
+                acct.balance_changes[0].value += 1;
+            }
+            "Forged +1 wei on post-execution withdrawal (block_access_index = n + 1)"
         }
         "phantom_write" => {
             if let Some(acct) = bal_for_par.accounts.first_mut() {
@@ -409,11 +477,43 @@ pub fn handle_run_block(body: &str) -> String {
             bal_for_par.accounts.pop();
             "Deleted last account from BAL (causing undeclared read/write)"
         }
-        _ => "None (valid canonical EIP-7928 BAL)",
+        _ => {
+            check_header_hash = is_lifecycle;
+            if is_lifecycle {
+                "None (valid canonical EIP-7928 BAL + Keccak-256 header verified + 0..n+1 lifecycle)"
+            } else {
+                "None (valid canonical EIP-7928 BAL)"
+            }
+        }
     };
 
     let t_par = Instant::now();
-    let par_res = execute_block_parallel(&initial_state, &env, &txs, &bal_for_par, threads);
+    let par_res = if is_lifecycle {
+        let expected_hash = if check_header_hash {
+            Some(seq.bal_hash)
+        } else {
+            None
+        };
+        execute_full_block_parallel(
+            &initial_state,
+            &env,
+            &txs,
+            &sys_ctx,
+            &bal_for_par,
+            expected_hash,
+            threads,
+        )
+    } else if check_header_hash {
+        match crate::encoding::verify_bal_hash(&bal_for_par, seq.bal_hash) {
+            Ok(_) => execute_block_parallel(&initial_state, &env, &txs, &bal_for_par, threads),
+            Err(m) => Err(ParallelValidationError::BalHashMismatch {
+                expected: m.expected,
+                computed: m.computed,
+            }),
+        }
+    } else {
+        execute_block_parallel(&initial_state, &env, &txs, &bal_for_par, threads)
+    };
     let par_us = t_par.elapsed().as_micros();
 
     let (par_ok, par_root, par_err, exact_match) = match &par_res {
@@ -527,8 +627,9 @@ pub fn handle_run_block(body: &str) -> String {
     let seq_root = format!("0x{:016x}", seq.final_state.state_root_hash());
 
     format!(
-        "{{\"scenario\":{},\"threads\":{},\"query_tx\":{},\"attack\":{},\"attack_description\":{},\"seq_root\":{},\"par_ok\":{},\"par_root\":{},\"par_error\":{},\"exact_match\":{},\"seq_us\":{},\"par_us\":{},\"stats\":{{\"accounts\":{},\"modified_slots\":{},\"storage_writes\":{},\"balance_writes\":{},\"nonce_writes\":{},\"max_writes_per_slot\":{}}},\"receipts\":{},\"bal\":{}}}",
+        "{{\"scenario\":{},\"lifecycle\":{},\"threads\":{},\"query_tx\":{},\"attack\":{},\"attack_description\":{},\"seq_root\":{},\"par_ok\":{},\"par_root\":{},\"par_error\":{},\"exact_match\":{},\"seq_us\":{},\"par_us\":{},\"bal_hash\":{},\"ssz_root\":{},\"rlp_size\":{},\"ssz_size\":{},\"rlp_roundtrip_ok\":{},\"stats\":{{\"accounts\":{},\"modified_slots\":{},\"storage_writes\":{},\"balance_writes\":{},\"nonce_writes\":{},\"max_writes_per_slot\":{}}},\"receipts\":{},\"bal\":{}}}",
         json_escape(&scenario),
+        is_lifecycle,
         threads,
         query_tx,
         json_escape(&attack),
@@ -546,6 +647,11 @@ pub fn handle_run_block(body: &str) -> String {
         exact_match,
         seq_us,
         par_us,
+        json_escape(&seq.bal_hash.to_hex()),
+        json_escape(&seq.ssz_root.to_hex()),
+        seq.rlp_size,
+        seq.ssz_size,
+        rlp_roundtrip_ok,
         stats.accounts,
         stats.storage_slots_modified,
         stats.total_storage_writes,
@@ -559,6 +665,13 @@ pub fn handle_run_block(body: &str) -> String {
 
 fn format_validation_error(err: &ParallelValidationError) -> String {
     match err {
+        ParallelValidationError::BalHashMismatch { expected, computed } => {
+            format!(
+                "BalHashMismatch: header expected {}, computed {}",
+                expected.short_hex(),
+                computed.short_hex()
+            )
+        }
         ParallelValidationError::InvalidBalOrdering(e) => {
             format!("InvalidBalOrdering: {:?}", e)
         }
@@ -717,12 +830,16 @@ pub fn handle_source_file(repo_root: &str, name: &str) -> Option<String> {
         "BinarySearch.antt" => "proofs/src/BinarySearch.antt",
         "Plan.antt" => "proofs/src/Plan.antt",
         "Together.antt" => "proofs/src/Together.antt",
+        "Lifecycle.antt" => "proofs/src/Lifecycle.antt",
         "accesses.rt" => "rattle/src/accesses.rt",
         "plan.rt" => "rattle/src/plan.rt",
         "together.rt" => "rattle/src/together.rt",
+        "main.rt" => "rattle/src/main.rt",
         "accesses.rs" => "src/accesses.rs",
         "plan.rs" => "src/plan.rs",
         "together.rs" => "src/together.rs",
+        "encoding.rs" => "src/encoding.rs",
+        "system_calls.rs" => "src/system_calls.rs",
         _ => return None,
     };
     let full = format!("{}/{}", repo_root, rel);

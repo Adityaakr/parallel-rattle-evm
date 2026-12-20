@@ -604,6 +604,7 @@
         <div>
           <label for="scenario">1. Pick a Block Scenario</label>
           <select id="scenario">
+            <option value="lifecycle">Full EIP-7928 Lifecycle (Index 0 SysCalls + 8 Txs + Index 9 Withdrawals)</option>
             <option value="defi">Contested 8-tx DeFi Token Ledger (RAW/WAR/WAW + REVERT)</option>
             <option value="deploy">Contract CREATE + Dependent Storage Calls (5 txs)</option>
           </select>
@@ -612,7 +613,9 @@
           <label for="attack">2. Try Breaking It (Adversarial BAL Attack)</label>
           <select id="attack">
             <option value="none">✓ Valid Canonical EIP-7928 BAL</option>
+            <option value="header_hash">⚔️ Header Keccak-256 BAL Hash Mismatch</option>
             <option value="forged_storage">⚔️ Forge +1 on Storage Post-Value</option>
+            <option value="forged_withdrawal">⚔️ Forge +1 wei on Withdrawal (Index n+1)</option>
             <option value="phantom_write">⚔️ Inject Phantom Storage Write</option>
             <option value="unsorted_accounts">⚔️ Unsort BAL Accounts</option>
             <option value="drop_account">⚔️ Drop Account (Undeclared Read)</option>
@@ -648,6 +651,24 @@
       </div>
       <div class="canvas-frame">
         <svg id="pipeline-svg" class="excali" viewBox="0 0 1100 315" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
+    </div>
+
+    <!-- EIP-7928 Cryptographic Commitments Strip (Keccak-256 RLP & SSZ hash_tree_root) -->
+    <div class="sketch-card tint-yellow" style="padding:14px 20px;">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
+        <div>
+          <div style="font-family:var(--title-hand); font-size:22px; font-weight:700;">🔐 EIP-7928 Wire Encoding &amp; Header Commitments</div>
+          <div class="mono" style="font-size:12px; margin-top:4px; word-break:break-all;">
+            <div><strong>block_access_list_hash (Keccak-256 RLP):</strong> <span id="bal-hash">-</span></div>
+            <div><strong>SSZ hash_tree_root (SHA-256):</strong> <span id="ssz-root">-</span></div>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <span class="stamp ok" id="rlp-pill">RLP: - B</span>
+          <span class="stamp ok" id="ssz-pill">SSZ: - B</span>
+          <span class="stamp ok" id="lifecycle-pill">Phases: 0..n+1</span>
+        </div>
       </div>
     </div>
 
@@ -749,7 +770,7 @@
         <span id="proof-status" class="stamp">Ready — click Run above</span>
       </div>
       <pre class="notebook" id="proof-output">Waiting for live verification run...
-Tip: Click "Run antt check --no-cache Live" above to type-check all 47 declarations from scratch (~0.5s).</pre>
+Tip: Click "Run antt check --no-cache Live" above to type-check all 57 declarations from scratch (~0.5s).</pre>
     </div>
   </section>
 
@@ -765,15 +786,19 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 47 declarati
       </div>
       <div class="file-tabs" id="file-tabs">
         <button class="file-btn active" data-file="Together.antt">Together.antt</button>
+        <button class="file-btn" data-file="Lifecycle.antt">Lifecycle.antt</button>
         <button class="file-btn" data-file="Plan.antt">Plan.antt</button>
         <button class="file-btn" data-file="Accesses.antt">Accesses.antt</button>
         <button class="file-btn" data-file="BinarySearch.antt">BinarySearch.antt</button>
+        <button class="file-btn" data-file="main.rt">main.rt</button>
         <button class="file-btn" data-file="accesses.rt">accesses.rt</button>
         <button class="file-btn" data-file="plan.rt">plan.rt</button>
         <button class="file-btn" data-file="together.rt">together.rt</button>
         <button class="file-btn" data-file="accesses.rs">accesses.rs</button>
         <button class="file-btn" data-file="plan.rs">plan.rs</button>
         <button class="file-btn" data-file="together.rs">together.rs</button>
+        <button class="file-btn" data-file="encoding.rs">encoding.rs</button>
+        <button class="file-btn" data-file="system_calls.rs">system_calls.rs</button>
       </div>
       <pre class="notebook" id="source-code">Loading...</pre>
     </div>
@@ -986,44 +1011,53 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 47 declarati
 
     svg.innerHTML = `
       ${svgDefs()}
-      ${drawSketchBox(24, 24, 250, 108, cssVar('--yellow-fill'), 'hatch-yellow', 'Accesses.antt', [
-        { text: 'latest_preceding_some_spec', mono: true },
-        { text: 'latest_preceding_val_step', mono: true },
+      ${drawSketchBox(16, 20, 212, 108, cssVar('--yellow-fill'), 'hatch-yellow', 'Accesses.antt', [
+        { text: 'latest_preceding_some', mono: true },
+        { text: 'latest_preceding_step', mono: true },
         { text: 'soundness + maximality' }
-      ], `<g transform="translate(186, 12)">${badgeFor(19)}</g>`)}
+      ], `<g transform="translate(144, 8)">${badgeFor(19)}</g>`)}
 
-      ${drawSketchBox(24, 162, 250, 108, cssVar('--blue-fill'), 'hatch-blue', 'BinarySearch.antt', [
-        { text: 'bsearch_eq_latest_preceding', mono: true },
-        { text: 'PartitionSpec invariant', mono: true },
-        { text: 'O(log n) == linear spec' }
-      ], `<g transform="translate(186, 150)">${badgeFor(8)}</g>`)}
+      ${drawSketchBox(16, 162, 212, 108, cssVar('--blue-fill'), 'hatch-blue', 'BinarySearch.antt', [
+        { text: 'bsearch_eq_latest', mono: true },
+        { text: 'PartitionSpec inv.', mono: true },
+        { text: 'O(log n) == spec' }
+      ], `<g transform="translate(144, 150)">${badgeFor(8)}</g>`)}
 
-      <path d="M 150 132 L 150 158" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="5 4" marker-end="${m}"/>
-      <path d="M 276 78 C 318 78, 315 135, 350 135" fill="none" stroke="${c}" stroke-width="2.4" marker-end="${m}"/>
+      <path d="M 122 128 L 122 158" fill="none" stroke="${c}" stroke-width="2" stroke-dasharray="5 4" marker-end="${m}"/>
+      <path d="M 230 74 C 258 74, 255 135, 274 135" fill="none" stroke="${c}" stroke-width="2.2" marker-end="${m}"/>
 
-      ${drawSketchBox(354, 86, 235, 118, cssVar('--purple-fill'), 'hatch-purple', 'Plan.antt', [
+      ${drawSketchBox(278, 86, 185, 118, cssVar('--purple-fill'), 'hatch-purple', 'Plan.antt', [
         { text: 'reconstruct_zero', mono: true },
         { text: 'reconstruct_step', mono: true },
-        { text: 'reconstruct(s0, bal, suc t)' },
+        { text: 'prestate(suc t)' },
         { text: '== apply_writes(t)' }
-      ], `<g transform="translate(498, 74)">${badgeFor(10)}</g>`)}
+      ], `<g transform="translate(380, 74)">${badgeFor(10)}</g>`)}
 
-      <path d="M 591 145 L 638 145" fill="none" stroke="${c}" stroke-width="2.6" marker-end="${m}"/>
+      <path d="M 465 145 L 494 145" fill="none" stroke="${c}" stroke-width="2.4" marker-end="${m}"/>
 
-      ${drawSketchBox(642, 74, 240, 142, cssVar('--green-fill'), 'hatch-green', 'Together.antt', [
-        { text: 'par_prestate_eq_seq_state', mono: true },
-        { text: 'par_outcome_eq_seq_outcome', mono: true },
-        { text: 'par_final_state_eq_seq_final', mono: true },
-        { text: 'Induction on tx index t ≤ n' }
-      ], `<g transform="translate(790, 62)">${badgeFor(10)}</g>`)}
+      ${drawSketchBox(498, 76, 198, 138, cssVar('--green-fill'), 'hatch-green', 'Together.antt', [
+        { text: 'par_prestate_eq_seq', mono: true },
+        { text: 'par_outcome_eq_seq', mono: true },
+        { text: 'par_final_eq_seq', mono: true },
+        { text: 'Induction on t ≤ n' }
+      ], `<g transform="translate(612, 64)">${badgeFor(10)}</g>`)}
 
-      <path d="M 884 145 L 924 145" fill="none" stroke="${c}" stroke-width="2.6" marker-end="${m}"/>
+      <path d="M 698 145 L 724 145" fill="none" stroke="${c}" stroke-width="2.4" marker-end="${m}"/>
+
+      ${drawSketchBox(728, 76, 195, 138, cssVar('--orange-fill'), 'hatch-yellow', 'Lifecycle.antt', [
+        { text: 'index 0: SysCalls', mono: true },
+        { text: '1..n: Parallel Txs', mono: true },
+        { text: 'n+1: Withdrawals', mono: true },
+        { text: 'lifecycle_final_eq', mono: true }
+      ], `<g transform="translate(838, 64)">${badgeFor(10)}</g>`)}
+
+      <path d="M 925 145 L 950 145" fill="none" stroke="${c}" stroke-width="2.4" marker-end="${m}"/>
 
       <!-- QED Seal -->
-      <path d="${sketchRectPath(928, 92, 150, 108)}" fill="${state === 'ok' ? cssVar('--green-fill') : cssVar('--surface')}" stroke="${state === 'ok' ? green : ink}" stroke-width="2.8"/>
-      <text x="1003" y="130" text-anchor="middle" fill="${state === 'ok' ? green : ink}" font-size="24" font-weight="700">★ Q.E.D.</text>
-      <text x="1003" y="154" text-anchor="middle" fill="${ink}" font-size="14" font-family="var(--mono)">47/47 admitted</text>
-      <text x="1003" y="176" text-anchor="middle" fill="${cssVar('--ink-muted')}" font-size="13">0 holes · 0 axioms</text>
+      <path d="${sketchRectPath(954, 92, 132, 108)}" fill="${state === 'ok' ? cssVar('--green-fill') : cssVar('--surface')}" stroke="${state === 'ok' ? green : ink}" stroke-width="2.8"/>
+      <text x="1020" y="130" text-anchor="middle" fill="${state === 'ok' ? green : ink}" font-size="23" font-weight="700">★ Q.E.D.</text>
+      <text x="1020" y="154" text-anchor="middle" fill="${ink}" font-size="13.5" font-family="var(--mono)">57/57 admitted</text>
+      <text x="1020" y="176" text-anchor="middle" fill="${cssVar('--ink-muted')}" font-size="12.5">0 holes · 0 axioms</text>
     `;
   }
 
@@ -1079,7 +1113,8 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 47 declarati
       const attack = document.getElementById('attack').value;
       const threads = Number(document.getElementById('threads').value);
       const queryInput = document.getElementById('query-tx');
-      const maxTx = scenario === 'deploy' ? 6 : 9;
+      const maxTx = scenario === 'deploy' ? 6 : (scenario === 'lifecycle' ? 10 : 9);
+      queryInput.min = scenario === 'lifecycle' ? '0' : '1';
       queryInput.max = String(maxTx);
       if (Number(queryInput.value) > maxTx) {
         queryInput.value = String(maxTx);
@@ -1100,6 +1135,11 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 47 declarati
       const vSub = document.getElementById('verdict-sub');
       document.getElementById('seq-root').textContent = data.seq_root;
       document.getElementById('par-root').textContent = data.par_root || 'REJECTED';
+      document.getElementById('bal-hash').textContent = data.bal_hash;
+      document.getElementById('ssz-root').textContent = data.ssz_root;
+      document.getElementById('rlp-pill').textContent = `RLP: ${data.rlp_size} B ${data.rlp_roundtrip_ok ? '✓' : '✕'}`;
+      document.getElementById('ssz-pill').textContent = `SSZ: ${data.ssz_size} B ✓`;
+      document.getElementById('lifecycle-pill').textContent = data.lifecycle ? 'Phases: 0 + 1..8 + 9' : 'Phases: 1..n';
 
       if (data.par_ok && data.exact_match) {
         vBox.className = 'verdict-banner ok';
