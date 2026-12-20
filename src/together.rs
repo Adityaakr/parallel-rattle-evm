@@ -1,19 +1,32 @@
 //! Parallel EIP-7928 block execution and validation (`together.rs`).
 //!
-//! Executes all transactions in a block concurrently against their reconstructed
-//! EIP-7928 pre-states (`plan.rs` + `accesses.rs`), validates every transaction's
-//! read/write footprint against the Block-Level Access List, and assembles the
-//! post-block state.
+//! Executes all phases of an Ethereum block concurrently against their
+//! reconstructed EIP-7928 pre-states (`plan.rs` + `accesses.rs`):
+//! - Index `0`: Pre-execution system calls (EIP-4788 beacon roots, EIP-2935 block history)
+//! - Indices `1..=n`: Block transactions across OS worker threads (`std::thread::scope`)
+//! - Index `n + 1`: Post-execution EIP-4895 validator withdrawals
 //!
-//! Corresponds to the parallel-equals-sequential equivalence theorem proved in
+//! Validates the Keccak-256 `block_access_list_hash` commitment, canonical
+//! EIP-7928 ordering, and every phase's read/write footprint against the BAL,
+//! then assembles the final post-block world state.
+//!
+//! Corresponds to the parallel-equals-sequential equivalence theorems proved in
 //! `proofs/src/Together.antt` and specified in `rattle/src/together.rt`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::accesses::change_at;
 use crate::bal::{BalInvariantError, BlockAccessList};
+use crate::crypto::Hash256;
+use crate::encoding::{
+    bal_ssz_hash_tree_root, block_access_list_hash, encode_bal_rlp, encode_bal_ssz,
+    verify_bal_hash,
+};
 use crate::evm::{apply_trace, execute_tx};
 use crate::plan::{reconstruct_final_state, TxPreStateView};
+use crate::system_calls::{
+    execute_post_execution_withdrawals, execute_pre_execution_system_calls, SystemCallContext,
+};
 use crate::types::{
     Address, BlockAccessIndex, BlockEnv, SlotKey, Transaction, TxAccessTrace, TxExecutionOutcome,
     TxReceipt, Word, WorldState,
@@ -25,12 +38,23 @@ pub struct BlockExecutionResult {
     pub final_state: WorldState,
     pub receipts: Vec<TxReceipt>,
     pub bal: BlockAccessList,
+    /// EIP-7928 `block_access_list_hash = keccak256(rlp.encode(bal))`.
+    pub bal_hash: Hash256,
+    /// Canonical SSZ SHA-256 `hash_tree_root(bal)`.
+    pub ssz_root: Hash256,
+    /// Encoded byte sizes for telemetry.
+    pub rlp_size: usize,
+    pub ssz_size: usize,
 }
 
-/// Detailed validation failure when a supplied EIP-7928 BAL does not match actual
-/// transaction execution.
+/// Detailed validation failure when a supplied EIP-7928 BAL does not match header
+/// commitments or actual execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParallelValidationError {
+    BalHashMismatch {
+        expected: Hash256,
+        computed: Hash256,
+    },
     InvalidBalOrdering(BalInvariantError),
     UndeclaredAccountRead {
         tx_index: BlockAccessIndex,
@@ -55,7 +79,27 @@ pub enum ParallelValidationError {
     },
 }
 
-/// Sequential reference block executor (also acts as the block-builder BAL generator).
+fn build_result(
+    final_state: WorldState,
+    receipts: Vec<TxReceipt>,
+    bal: BlockAccessList,
+) -> BlockExecutionResult {
+    let rlp = encode_bal_rlp(&bal);
+    let ssz = encode_bal_ssz(&bal);
+    let bal_hash = crate::crypto::keccak256(&rlp);
+    let ssz_root = bal_ssz_hash_tree_root(&bal);
+    BlockExecutionResult {
+        final_state,
+        receipts,
+        bal,
+        bal_hash,
+        ssz_root,
+        rlp_size: rlp.len(),
+        ssz_size: ssz.len(),
+    }
+}
+
+/// Sequential reference block executor for transaction-only blocks (`1..=n`).
 pub fn execute_block_sequential(
     initial_state: &WorldState,
     env: &BlockEnv,
@@ -75,31 +119,62 @@ pub fn execute_block_sequential(
 
     state.canonicalize();
     let bal = BlockAccessList::from_traces(&indexed_traces);
-
-    BlockExecutionResult {
-        final_state: state,
-        receipts,
-        bal,
-    }
+    build_result(state, receipts, bal)
 }
 
-/// Validate that `outcomes` (indexed `1..=txs.len()`) match `bal` with exact
-/// read-completeness, write-soundness, and write-completeness (no phantom writes).
-pub fn validate_outcomes_against_bal(
+/// Sequential reference executor for a complete 3-phase EIP-7928 block:
+/// - `block_access_index = 0`: Pre-execution system calls (EIP-4788 + EIP-2935)
+/// - `block_access_index = 1..=n`: Transactions
+/// - `block_access_index = n + 1`: Post-execution withdrawals (EIP-4895)
+pub fn execute_full_block_sequential(
+    initial_state: &WorldState,
+    env: &BlockEnv,
+    txs: &[Transaction],
+    sys_ctx: &SystemCallContext,
+) -> BlockExecutionResult {
+    let mut state = initial_state.clone();
+    let mut receipts = Vec::with_capacity(txs.len());
+    let mut indexed_traces: Vec<(BlockAccessIndex, TxAccessTrace)> =
+        Vec::with_capacity(txs.len() + 2);
+
+    // Phase 0: Pre-execution system calls (index = 0)
+    let pre_trace = execute_pre_execution_system_calls(&state, sys_ctx);
+    apply_trace(&mut state, &pre_trace);
+    indexed_traces.push((0, pre_trace));
+
+    // Phase 1..=n: Block transactions
+    for (i, tx) in txs.iter().enumerate() {
+        let tx_index = (i + 1) as BlockAccessIndex;
+        let outcome = execute_tx(&state, env, tx, tx_index);
+        apply_trace(&mut state, &outcome.trace);
+        receipts.push(outcome.receipt);
+        indexed_traces.push((tx_index, outcome.trace));
+    }
+
+    // Phase n+1: Post-execution EIP-4895 withdrawals (index = n + 1)
+    let post_index = (txs.len() + 1) as BlockAccessIndex;
+    let post_trace = execute_post_execution_withdrawals(&state, &sys_ctx.withdrawals);
+    apply_trace(&mut state, &post_trace);
+    indexed_traces.push((post_index, post_trace));
+
+    state.canonicalize();
+    let bal = BlockAccessList::from_traces(&indexed_traces);
+    build_result(state, receipts, bal)
+}
+
+/// Validate any set of `(block_access_index, TxAccessTrace)` entries against `bal`
+/// with exact read-completeness, write-soundness, and write-completeness (no phantom writes).
+pub fn validate_indexed_traces_against_bal(
     bal: &BlockAccessList,
-    outcomes: &[TxExecutionOutcome],
+    indexed_traces: &[(BlockAccessIndex, &TxAccessTrace)],
 ) -> Result<(), ParallelValidationError> {
-    // 1. Check read completeness and write soundness for every transaction.
     let mut observed_balance_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
     let mut observed_nonce_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
     let mut observed_code_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
     let mut observed_storage_writes: BTreeSet<(BlockAccessIndex, Address, SlotKey)> =
         BTreeSet::new();
 
-    for (i, outcome) in outcomes.iter().enumerate() {
-        let tx_index = (i + 1) as BlockAccessIndex;
-        let trace = &outcome.trace;
-
+    for &(tx_index, trace) in indexed_traces {
         for &addr in &trace.accounts_read {
             if bal.find_account(addr).is_none() {
                 return Err(ParallelValidationError::UndeclaredAccountRead {
@@ -187,8 +262,7 @@ pub fn validate_outcomes_against_bal(
         }
     }
 
-    // 2. Check write completeness: every BAL change entry must correspond to an
-    //    actual write produced by the matching transaction (no phantom/forged entries).
+    // Check write completeness: every BAL change entry must match an observed write.
     for acct in &bal.accounts {
         for c in &acct.balance_changes {
             if !observed_balance_writes.contains(&(c.index, acct.address)) {
@@ -237,18 +311,20 @@ pub fn validate_outcomes_against_bal(
     Ok(())
 }
 
-/// Execute all transactions in a block **in parallel** using an EIP-7928 BAL.
-///
-/// Each worker thread receives a slice of transactions and runs each transaction
-/// `tx_index` against its independently reconstructed `TxPreStateView` (using
-/// `plan.rs` + `accesses.rs`). Once all workers complete, every read/write trace
-/// is strictly validated against `bal`, and the final state is reconstructed via
-/// `plan::reconstruct_final_state`.
-///
-/// # Theorem (proved in `proofs/src/Together.antt`)
-/// Whenever `execute_block_parallel(S_0, env, txs, bal, threads)` returns `Ok(par)`,
-/// `par.receipts == seq.receipts` and `par.final_state == seq.final_state` where
-/// `seq = execute_block_sequential(S_0, env, txs)`.
+/// Validate transaction-only outcomes (`1..=txs.len()`) against `bal`.
+pub fn validate_outcomes_against_bal(
+    bal: &BlockAccessList,
+    outcomes: &[TxExecutionOutcome],
+) -> Result<(), ParallelValidationError> {
+    let indexed: Vec<(BlockAccessIndex, &TxAccessTrace)> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(i, o)| ((i + 1) as BlockAccessIndex, &o.trace))
+        .collect();
+    validate_indexed_traces_against_bal(bal, &indexed)
+}
+
+/// Execute all transactions in a block **in parallel** using an EIP-7928 BAL (`1..=n`).
 pub fn execute_block_parallel(
     initial_state: &WorldState,
     env: &BlockEnv,
@@ -263,11 +339,7 @@ pub fn execute_block_parallel(
     if txs.is_empty() {
         validate_outcomes_against_bal(bal, &[])?;
         let final_state = reconstruct_final_state(initial_state, bal, 0);
-        return Ok(BlockExecutionResult {
-            final_state,
-            receipts: Vec::new(),
-            bal: bal.clone(),
-        });
+        return Ok(build_result(final_state, Vec::new(), bal.clone()));
     }
 
     let workers = num_threads.max(1).min(txs.len());
@@ -309,11 +381,100 @@ pub fn execute_block_parallel(
     let receipts = outcomes.into_iter().map(|o| o.receipt).collect();
     let final_state = reconstruct_final_state(initial_state, bal, max_index);
 
-    Ok(BlockExecutionResult {
-        final_state,
-        receipts,
-        bal: bal.clone(),
-    })
+    Ok(build_result(final_state, receipts, bal.clone()))
+}
+
+/// Execute a complete 3-phase EIP-7928 block (`0` pre-exec, `1..=n` txs, `n+1` withdrawals)
+/// **in parallel** with optional Keccak-256 `block_access_list_hash` header verification.
+///
+/// Even phase `0` (EIP-4788 / EIP-2935) and phase `n + 1` (EIP-4895 withdrawals)
+/// execute concurrently alongside transactions `1..=n` because every phase reads
+/// its reconstructed pre-state from `TxPreStateView`!
+pub fn execute_full_block_parallel(
+    initial_state: &WorldState,
+    env: &BlockEnv,
+    txs: &[Transaction],
+    sys_ctx: &SystemCallContext,
+    bal: &BlockAccessList,
+    expected_bal_hash: Option<Hash256>,
+    num_threads: usize,
+) -> Result<BlockExecutionResult, ParallelValidationError> {
+    if let Some(expected) = expected_bal_hash {
+        verify_bal_hash(bal, expected).map_err(|m| ParallelValidationError::BalHashMismatch {
+            expected: m.expected,
+            computed: m.computed,
+        })?;
+    }
+
+    let post_index = (txs.len() + 1) as BlockAccessIndex;
+    bal.validate_ordering(post_index)
+        .map_err(ParallelValidationError::InvalidBalOrdering)?;
+
+    let (pre_trace, outcomes, post_trace) = std::thread::scope(|scope| {
+        // Phase 0: Pre-execution system calls at index 0
+        let pre_handle = scope.spawn(|| {
+            let prestate = TxPreStateView::new(initial_state, bal, 0);
+            execute_pre_execution_system_calls(&prestate, sys_ctx)
+        });
+
+        // Phase n+1: Post-execution withdrawals at index n+1
+        let post_handle = scope.spawn(|| {
+            let prestate = TxPreStateView::new(initial_state, bal, post_index);
+            execute_post_execution_withdrawals(&prestate, &sys_ctx.withdrawals)
+        });
+
+        // Phase 1..=n: Parallel transaction workers
+        let tx_outcomes = if txs.is_empty() {
+            Vec::new()
+        } else {
+            let workers = num_threads.max(1).min(txs.len());
+            let chunk_size = txs.len().div_ceil(workers);
+            let mut handles = Vec::with_capacity(workers);
+            for (chunk_idx, chunk) in txs.chunks(chunk_size).enumerate() {
+                let base_offset = chunk_idx * chunk_size;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (offset, tx) in chunk.iter().enumerate() {
+                        let idx = base_offset + offset;
+                        let tx_index = (idx + 1) as BlockAccessIndex;
+                        let prestate = TxPreStateView::new(initial_state, bal, tx_index);
+                        let outcome = execute_tx(&prestate, env, tx, tx_index);
+                        local.push((idx, outcome));
+                    }
+                    local
+                }));
+            }
+            let mut ordered: BTreeMap<usize, TxExecutionOutcome> = BTreeMap::new();
+            for h in handles {
+                for (idx, outcome) in h.join().expect("parallel EVM worker panicked") {
+                    ordered.insert(idx, outcome);
+                }
+            }
+            ordered.into_values().collect::<Vec<_>>()
+        };
+
+        let pre = pre_handle.join().expect("pre-exec worker panicked");
+        let post = post_handle.join().expect("post-exec worker panicked");
+        (pre, tx_outcomes, post)
+    });
+
+    let mut all_traces: Vec<(BlockAccessIndex, &TxAccessTrace)> =
+        Vec::with_capacity(outcomes.len() + 2);
+    all_traces.push((0, &pre_trace));
+    for (i, o) in outcomes.iter().enumerate() {
+        all_traces.push(((i + 1) as BlockAccessIndex, &o.trace));
+    }
+    all_traces.push((post_index, &post_trace));
+
+    validate_indexed_traces_against_bal(bal, &all_traces)?;
+
+    let receipts = outcomes.into_iter().map(|o| o.receipt).collect();
+    let final_state = reconstruct_final_state(initial_state, bal, post_index);
+
+    // Confirm computed hash matches block_access_list_hash(bal)
+    let res = build_result(final_state, receipts, bal.clone());
+    debug_assert_eq!(res.bal_hash, block_access_list_hash(bal));
+    Ok(res)
 }
 
 /// Helper to summarize state diff counts for demos and telemetry.

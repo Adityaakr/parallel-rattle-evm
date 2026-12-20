@@ -1,7 +1,10 @@
 pub mod accesses;
 pub mod bal;
+pub mod crypto;
+pub mod encoding;
 pub mod evm;
 pub mod plan;
+pub mod system_calls;
 pub mod together;
 pub mod types;
 pub mod web_api;

@@ -4,16 +4,56 @@ use parallel_rattle_evm::accesses::{
 use parallel_rattle_evm::bal::{
     AccountChanges, BalInvariantError, BlockAccessList, IndexedChange, SlotChanges,
 };
+use parallel_rattle_evm::crypto::{keccak256, sha256, Hash256};
+use parallel_rattle_evm::encoding::{
+    bal_ssz_hash_tree_root, block_access_list_hash, decode_bal_rlp, encode_bal_rlp, encode_bal_ssz,
+    verify_bal_hash,
+};
 use parallel_rattle_evm::evm::op;
 use parallel_rattle_evm::plan::{reconstruct_final_state, reconstruct_state_before};
+use parallel_rattle_evm::system_calls::{
+    SystemCallContext, Withdrawal, BEACON_ROOTS_ADDRESS, HISTORY_BUFFER_LENGTH,
+    HISTORY_STORAGE_ADDRESS,
+};
 use parallel_rattle_evm::together::{
-    encode_u64_arg, execute_block_parallel, execute_block_sequential, ParallelValidationError,
+    encode_u64_arg, execute_block_parallel, execute_block_sequential, execute_full_block_parallel,
+    execute_full_block_sequential, ParallelValidationError,
 };
 use parallel_rattle_evm::types::{AccountState, Address, BlockEnv, SlotKey, Transaction, WorldState};
 
 #[test]
+fn keccak256_and_sha256_match_official_vectors_and_eip7928_empty_bal_hash() {
+    assert_eq!(
+        keccak256(b"").to_hex(),
+        "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    );
+    assert_eq!(
+        keccak256(b"abc").to_hex(),
+        "0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
+    );
+    assert_eq!(
+        sha256(b"").to_hex(),
+        "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256(b"abc").to_hex(),
+        "0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // Official EIP-7928 empty BAL hash: keccak256(rlp.encode([])) = keccak256([0xc0])
+    let empty = BlockAccessList::default();
+    let rlp = encode_bal_rlp(&empty);
+    assert_eq!(rlp, vec![0xc0]);
+    let hash = block_access_list_hash(&empty);
+    assert_eq!(hash, Hash256::EMPTY_BAL);
+    assert_eq!(
+        hash.to_hex(),
+        "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"
+    );
+}
+
+#[test]
 fn accesses_binary_search_matches_linear_spec_exhaustively() {
-    // Exhaustively test every subset of indices in 0..8 and every query 0..=9.
     for mask in 0u16..(1 << 8) {
         let mut changes = Vec::new();
         for bit in 0..8u64 {
@@ -104,16 +144,10 @@ fn plan_reconstructs_exact_intermediate_sequential_states() {
 
     let full_seq = execute_block_sequential(&s0, &env, &txs);
 
-    // Check every intermediate pre-state t = 1..=txs.len()+1 matches prefix sequential execution!
     for prefix_len in 0..=txs.len() {
         let prefix_seq = execute_block_sequential(&s0, &env, &txs[..prefix_len]);
         let reconstructed = reconstruct_state_before(&s0, &full_seq.bal, (prefix_len + 1) as u64);
-        assert_eq!(
-            reconstructed, prefix_seq.final_state,
-            "reconstructed state before tx {} must equal sequential state after {} txs",
-            prefix_len + 1,
-            prefix_len
-        );
+        assert_eq!(reconstructed, prefix_seq.final_state);
     }
 
     let final_reconstructed = reconstruct_final_state(&s0, &full_seq.bal, txs.len() as u64);
@@ -136,7 +170,6 @@ fn parallel_execution_matches_sequential_with_contract_deploy_and_calls() {
     s0.set_balance(user1, 50_000_000);
     s0.set_balance(user2, 50_000_000);
 
-    // Simple counter contract: SSTORE(0, SLOAD(0) + calldata[0])
     let counter_code = vec![
         op::PUSH1, 0, op::CALLDATALOAD,
         op::PUSH1, 0, op::SLOAD,
@@ -148,7 +181,6 @@ fn parallel_execution_matches_sequential_with_contract_deploy_and_calls() {
     let deployed_addr = parallel_rattle_evm::evm::create_address(deployer, 0);
 
     let txs = vec![
-        // tx1: deploy counter contract
         Transaction {
             sender: deployer,
             to: None,
@@ -158,7 +190,6 @@ fn parallel_execution_matches_sequential_with_contract_deploy_and_calls() {
             gas_price: 2,
             data: counter_code,
         },
-        // tx2: user1 adds 10 to newly deployed contract! (code dependency on tx1!)
         Transaction {
             sender: user1,
             to: Some(deployed_addr),
@@ -168,7 +199,6 @@ fn parallel_execution_matches_sequential_with_contract_deploy_and_calls() {
             gas_price: 2,
             data: encode_u64_arg(10).to_vec(),
         },
-        // tx3: user2 adds 32 to newly deployed contract! (storage dependency on tx2!)
         Transaction {
             sender: user2,
             to: Some(deployed_addr),
@@ -186,10 +216,161 @@ fn parallel_execution_matches_sequential_with_contract_deploy_and_calls() {
 
     assert_eq!(seq.receipts, par.receipts);
     assert_eq!(seq.final_state, par.final_state);
+    assert_eq!(seq.bal_hash, par.bal_hash);
+    assert_eq!(seq.ssz_root, par.ssz_root);
     assert_eq!(
         par.final_state.storage(deployed_addr, SlotKey::from_u64(0)),
         42
     );
+
+    // RLP round-trip check on a BAL containing storage, balance, nonce, and code changes
+    let rlp = encode_bal_rlp(&seq.bal);
+    let decoded = decode_bal_rlp(&rlp).expect("RLP decode must succeed");
+    assert_eq!(decoded, seq.bal);
+    assert!(verify_bal_hash(&decoded, seq.bal_hash).is_ok());
+
+    // SSZ encoding non-empty & deterministic hash_tree_root
+    let ssz = encode_bal_ssz(&seq.bal);
+    assert!(!ssz.is_empty());
+    assert_eq!(bal_ssz_hash_tree_root(&decoded), seq.ssz_root);
+}
+
+#[test]
+fn full_eip7928_lifecycle_index_0_system_calls_and_n_plus_1_withdrawals() {
+    let env = BlockEnv {
+        number: 22_000_000,
+        coinbase: Address::from_u64(0xFEE),
+        base_fee: 10,
+    };
+    let alice = Address::from_u64(1);
+    let bob = Address::from_u64(2);
+    let validator_a = Address::from_u64(0xA001);
+
+    let mut s0 = WorldState::new();
+    s0.set_balance(alice, 50_000_000);
+    s0.set_balance(bob, 10_000_000);
+
+    let sys_ctx = SystemCallContext {
+        block_number: env.number,
+        timestamp: 1_766_000_012,
+        parent_beacon_block_root: 0xDEAD_BEEF_CAFE_BABEu128,
+        parent_block_hash: 0x1234_5678_9ABC_DEF0u128,
+        withdrawals: vec![
+            // Alice both sends a tx at index 1 AND receives a withdrawal at index n+1!
+            Withdrawal {
+                index: 100,
+                validator_index: 42,
+                address: alice,
+                amount_gwei: 32_000, // 32,000 gwei = 32_000_000_000_000 wei
+            },
+            Withdrawal {
+                index: 101,
+                validator_index: 99,
+                address: validator_a,
+                amount_gwei: 16_500,
+            },
+        ],
+    };
+
+    let txs = vec![
+        Transaction {
+            sender: alice,
+            to: Some(bob),
+            value: 5_000,
+            nonce: 0,
+            gas_limit: 21_000,
+            gas_price: 20,
+            data: vec![],
+        },
+        Transaction {
+            sender: bob,
+            to: Some(alice),
+            value: 1_500,
+            nonce: 0,
+            gas_limit: 21_000,
+            gas_price: 15,
+            data: vec![],
+        },
+    ];
+
+    let seq = execute_full_block_sequential(&s0, &env, &txs, &sys_ctx);
+    let par = execute_full_block_parallel(
+        &s0,
+        &env,
+        &txs,
+        &sys_ctx,
+        &seq.bal,
+        Some(seq.bal_hash),
+        4,
+    )
+    .expect("full 3-phase EIP-7928 block must pass parallel validation");
+
+    assert_eq!(seq.receipts, par.receipts);
+    assert_eq!(seq.final_state, par.final_state);
+    assert_eq!(seq.bal_hash, par.bal_hash);
+    assert_eq!(seq.ssz_root, par.ssz_root);
+
+    // Verify index 0 pre-exec writes landed in final state
+    let ts_slot = SlotKey::from_u64(sys_ctx.timestamp % HISTORY_BUFFER_LENGTH);
+    let root_slot = SlotKey::from_u64((sys_ctx.timestamp % HISTORY_BUFFER_LENGTH) + HISTORY_BUFFER_LENGTH);
+    let parent_slot = SlotKey::from_u64((env.number - 1) % HISTORY_BUFFER_LENGTH);
+    assert_eq!(
+        par.final_state.storage(BEACON_ROOTS_ADDRESS, ts_slot),
+        sys_ctx.timestamp as u128
+    );
+    assert_eq!(
+        par.final_state.storage(BEACON_ROOTS_ADDRESS, root_slot),
+        sys_ctx.parent_beacon_block_root
+    );
+    assert_eq!(
+        par.final_state.storage(HISTORY_STORAGE_ADDRESS, parent_slot),
+        sys_ctx.parent_block_hash
+    );
+
+    // Verify index n+1 = 3 withdrawal credited validator_a & Alice!
+    assert_eq!(
+        par.final_state.balance(validator_a),
+        16_500u128 * 1_000_000_000
+    );
+    assert!(par.final_state.balance(alice) > 32_000u128 * 1_000_000_000);
+
+    // RLP round-trip preserves 0..=n+1 indices & Keccak-256 hash
+    let rlp = encode_bal_rlp(&seq.bal);
+    let decoded = decode_bal_rlp(&rlp).expect("RLP decode of full lifecycle BAL");
+    assert_eq!(decoded, seq.bal);
+    assert_eq!(block_access_list_hash(&decoded), seq.bal_hash);
+
+    // Tampered BAL fails Keccak-256 header commitment check immediately
+    let mut bad_bal = seq.bal.clone();
+    bad_bal
+        .accounts
+        .iter_mut()
+        .find(|a| a.address == validator_a)
+        .unwrap()
+        .balance_changes[0]
+        .value += 1;
+    let err = execute_full_block_parallel(
+        &s0,
+        &env,
+        &txs,
+        &sys_ctx,
+        &bad_bal,
+        Some(seq.bal_hash),
+        4,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParallelValidationError::BalHashMismatch { .. }));
+
+    // Even if header hash check is skipped, parallel write validation catches the forged withdrawal at index n+1!
+    let err2 = execute_full_block_parallel(&s0, &env, &txs, &sys_ctx, &bad_bal, None, 4).unwrap_err();
+    assert!(matches!(
+        err2,
+        ParallelValidationError::MissingOrMismatchedWrite {
+            tx_index: 3,
+            field: "balance",
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -204,7 +385,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
 
     let mut s0 = WorldState::new();
     s0.set_balance(alice, 10_000_000);
-    // Contract reads slot 5 and returns it (read-only storage access!)
     let reader_code = vec![op::PUSH1, 5, op::SLOAD, op::RETURN_TOP];
     let mut c_acct = AccountState {
         balance: 0,
@@ -227,7 +407,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
 
     let seq = execute_block_sequential(&s0, &env, &txs);
 
-    // 1. Unsorted accounts
     let mut bad_order = seq.bal.clone();
     bad_order.accounts.reverse();
     let err = execute_block_parallel(&s0, &env, &txs, &bad_order, 2).unwrap_err();
@@ -236,7 +415,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
         ParallelValidationError::InvalidBalOrdering(BalInvariantError::AccountsNotStrictlySorted { .. })
     ));
 
-    // 2. Undeclared storage read
     let mut missing_read = seq.bal.clone();
     missing_read
         .accounts
@@ -251,7 +429,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
         ParallelValidationError::UndeclaredStorageRead { .. }
     ));
 
-    // 3. Phantom write injected into BAL
     let mut phantom = seq.bal.clone();
     phantom
         .accounts
@@ -266,7 +443,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
     let err = execute_block_parallel(&s0, &env, &txs, &phantom, 2).unwrap_err();
     assert!(matches!(err, ParallelValidationError::PhantomBalWrite { .. }));
 
-    // 4. Forged balance value
     let mut forged = seq.bal.clone();
     forged
         .accounts
@@ -281,7 +457,6 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
         ParallelValidationError::MissingOrMismatchedWrite { field: "balance", .. }
     ));
 
-    // 5. Duplicate index in change list
     let dup_bal = BlockAccessList::new(vec![AccountChanges {
         address: alice,
         storage_changes: vec![],
@@ -295,6 +470,5 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
         Err(BalInvariantError::ChangesNotStrictlySorted { .. })
     ));
 
-    // Sanity check helper latest_preceding directly
     assert_eq!(latest_preceding::<u128>(&[], 5), None);
 }

@@ -2,10 +2,14 @@ use std::time::Instant;
 
 use parallel_rattle_evm::accesses::{latest_preceding_entry, latest_preceding_spec};
 use parallel_rattle_evm::bal::IndexedChange;
+use parallel_rattle_evm::encoding::decode_bal_rlp;
 use parallel_rattle_evm::evm::op;
+use parallel_rattle_evm::system_calls::{
+    SystemCallContext, Withdrawal, BEACON_ROOTS_ADDRESS, HISTORY_BUFFER_LENGTH,
+};
 use parallel_rattle_evm::together::{
-    encode_u64_arg, execute_block_parallel, execute_block_sequential, summarize_bal,
-    ParallelValidationError,
+    encode_u64_arg, execute_block_parallel, execute_block_sequential, execute_full_block_parallel,
+    execute_full_block_sequential, summarize_bal, ParallelValidationError,
 };
 use parallel_rattle_evm::types::{AccountState, Address, BlockEnv, SlotKey, Transaction, WorldState};
 
@@ -269,22 +273,64 @@ fn main() {
         },
     ];
 
-    let seq = execute_block_sequential(&initial_state, &env, &txs);
-    let par = execute_block_parallel(&initial_state, &env, &txs, &seq.bal, 4)
-        .expect("valid EIP-7928 BAL must pass parallel validation");
+    let validator_addr = Address::from_u64(0xA001);
+    let sys_ctx = SystemCallContext {
+        block_number: env.number,
+        timestamp: 1_766_000_012,
+        parent_beacon_block_root: 0xDEAD_BEEF_CAFE_BABEu128,
+        parent_block_hash: 0x1234_5678_9ABC_DEF0u128,
+        withdrawals: vec![
+            Withdrawal {
+                index: 100,
+                validator_index: 42,
+                address: alice,
+                amount_gwei: 32_000,
+            },
+            Withdrawal {
+                index: 101,
+                validator_index: 99,
+                address: validator_addr,
+                amount_gwei: 16_500,
+            },
+        ],
+    };
+
+    let seq = execute_full_block_sequential(&initial_state, &env, &txs, &sys_ctx);
+    let par = execute_full_block_parallel(
+        &initial_state,
+        &env,
+        &txs,
+        &sys_ctx,
+        &seq.bal,
+        Some(seq.bal_hash),
+        4,
+    )
+    .expect("valid EIP-7928 BAL must pass parallel validation");
 
     assert_eq!(seq.receipts, par.receipts);
     assert_eq!(seq.final_state, par.final_state);
+    assert_eq!(seq.bal_hash, par.bal_hash);
+    assert_eq!(seq.ssz_root, par.ssz_root);
+
+    // Verify canonical RLP round-trip
+    let decoded = decode_bal_rlp(&parallel_rattle_evm::encoding::encode_bal_rlp(&seq.bal))
+        .expect("canonical EIP-7928 RLP round-trip must succeed");
+    assert_eq!(decoded, seq.bal);
 
     let stats = summarize_bal(&seq.bal);
-    println!("\n[2/3] Contested 8-tx DeFi/Token Block (RAW/WAR/WAW + REVERT):");
+    let beacon_root_slot =
+        SlotKey::from_u64((sys_ctx.timestamp % HISTORY_BUFFER_LENGTH) + HISTORY_BUFFER_LENGTH);
+    println!("\n[2/3] Full 3-Phase EIP-7928 Block (Index 0 SysCalls + 8 Contested Txs + Index 9 Withdrawals):");
     println!(
-        "  BAL summary     : {} accounts, {} modified slots, {} storage writes (max {} writes/slot)",
+        "  BAL summary     : {} accounts, {} modified slots, {} storage writes (RLP={} B, SSZ={} B)",
         stats.accounts,
         stats.storage_slots_modified,
         stats.total_storage_writes,
-        stats.max_writes_to_single_slot
+        seq.rlp_size,
+        seq.ssz_size
     );
+    println!("  BAL Keccak-256  : {}", seq.bal_hash);
+    println!("  BAL SSZ Root    : {}", seq.ssz_root);
     println!(
         "  Sequential root : 0x{:016x}",
         seq.final_state.state_root_hash()
@@ -292,6 +338,11 @@ fn main() {
     println!(
         "  Parallel root   : 0x{:016x}  [EXACT MATCH]",
         par.final_state.state_root_hash()
+    );
+    println!(
+        "  Phase 0 (EIP-4788 beacon root stored): 0x{:x}",
+        par.final_state
+            .storage(BEACON_ROOTS_ADDRESS, beacon_root_slot)
     );
     for r in &par.receipts {
         println!(
@@ -303,6 +354,10 @@ fn main() {
         );
     }
     println!(
+        "  Phase 9 (EIP-4895 withdrawals): validator 0xa001 balance = {} wei",
+        par.final_state.balance(validator_addr)
+    );
+    println!(
         "  Final token balances: Alice={}, Bob={}, Carol={}, Dave={}, TotalTransfers={}",
         par.final_state.storage(token, SlotKey::from_u64(1)),
         par.final_state.storage(token, SlotKey::from_u64(2)),
@@ -311,22 +366,43 @@ fn main() {
         par.final_state.storage(token, SlotKey::from_u64(0)),
     );
 
-    // Adversarial BAL tampering check
+    // Adversarial BAL tampering check (both Keccak-256 header mismatch AND write validation!)
     let mut forged_bal = seq.bal.clone();
     if let Some(acct) = forged_bal.accounts.iter_mut().find(|a| a.address == token) {
         if let Some(sc) = acct.storage_changes.first_mut() {
             sc.changes[0].value += 1;
         }
     }
-    let tampered = execute_block_parallel(&initial_state, &env, &txs, &forged_bal, 4);
+    let tampered_hdr = execute_full_block_parallel(
+        &initial_state,
+        &env,
+        &txs,
+        &sys_ctx,
+        &forged_bal,
+        Some(seq.bal_hash),
+        4,
+    );
     assert!(
         matches!(
-            tampered,
+            tampered_hdr,
+            Err(ParallelValidationError::BalHashMismatch { .. })
+        ),
+        "forged BAL must fail Keccak-256 header hash check"
+    );
+    let tampered_exec =
+        execute_full_block_parallel(&initial_state, &env, &txs, &sys_ctx, &forged_bal, None, 4);
+    assert!(
+        matches!(
+            tampered_exec,
             Err(ParallelValidationError::MissingOrMismatchedWrite { .. })
         ),
-        "forged BAL write must be rejected"
+        "forged BAL write must also be rejected by execution validation"
     );
-    println!("  Adversarial BAL forgery test: REJECTED as expected ({:?}).", tampered.unwrap_err());
+    println!(
+        "  Adversarial BAL forgery tests: REJECTED at header ({:?}) & execution ({:?}).",
+        tampered_hdr.unwrap_err(),
+        tampered_exec.unwrap_err()
+    );
 
     // ------------------------------------------------------------------
     // 3. Multi-thread throughput benchmark (200 compute-heavy txs)
