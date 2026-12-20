@@ -1,0 +1,31 @@
+-- Loop invariants and termination measures for `rattle/src/accesses.rt` (`rattle/proofs/Invariants.antt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, None, Option, Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.parallel_rattle_evm.crate.given use
+    accesses-change_at-given, accesses-latest_preceding-given
+from native.List use get_elem?
+
+abbrev pub accesses-latest_preceding {𝓁} : accesses-latest_preceding-given {𝓁, _}
+accesses-latest_preceding = record {
+  loop-bsearch = λ now.
+    (now.lo ≤ now.hi)
+    × (now.hi ≤ length now.changes.now)
+    × ((i : ℕ) → (c : _) → i < now.lo → get_elem? now.changes.now i ≡ Some c → c.index < now.tx_index)
+    × ((i : ℕ) → (c : _) → now.hi ≤ i → get_elem? now.changes.now i ≡ Some c → now.tx_index ≤ c.index);
+  loop-bsearch-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub accesses-change_at {𝓁} : accesses-change_at-given {𝓁, _}
+accesses-change_at = record {
+  loop-exact = λ now.
+    (now.lo ≤ now.hi)
+    × (now.hi ≤ length now.changes.now)
+    × ((i : ℕ) → (c : _) → i < now.lo → get_elem? now.changes.now i ≡ Some c → c.index < now.tx_index)
+    × ((i : ℕ) → (c : _) → now.hi ≤ i → get_elem? now.changes.now i ≡ Some c → now.tx_index < c.index);
+  loop-exact-measure = λ now. now.hi - now.lo;
+}

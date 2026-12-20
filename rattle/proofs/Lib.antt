@@ -1,0 +1,9 @@
+-- Default tactic ruleset for the Rattle `parallel_rattle_evm` crate (`rattle/proofs/Lib.antt`).
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc)

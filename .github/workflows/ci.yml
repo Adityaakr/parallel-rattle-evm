@@ -1,0 +1,35 @@
+name: CI — Rust Engine & AnTT Formal Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-engine:
+    name: Rust EIP-7928 Engine & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full test suite (Keccak-256, RLP/SSZ, 0..n+1 lifecycle, BAL attacks)
+        run: cargo test --verbose
+      - name: Run parallel execution demo & benchmark
+        run: cargo run --release
+      - name: Build web frontend server binary
+        run: cargo build --release --bin web
+
+  antt-proofs:
+    name: Machine-Check AnTT Proofs (--no-cache)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Shallow clone anthropics/rattle (AnTT proof checker)
+        run: git clone --depth 1 https://github.com/anthropics/rattle.git ../rattle
+      - name: Build AnTT proof checker
+        working-directory: ../rattle/antt
+        run: cargo build -p antt
+      - name: Verify all 57 AnTT declarations (0 holes, 0 axioms, --no-cache)
+        run: ./scripts/verify-proofs.sh ../rattle/antt

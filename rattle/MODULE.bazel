@@ -1,0 +1,13 @@
+module(
+    name = "parallel_rattle_evm",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+
+# Points to the `rattle/` directory of a local checkout of https://github.com/anthropics/rattle.
+# Override via `--override_module=rattle=/path/to/rattle/rattle` or scripts/build-rattle-elf.sh.
+local_path_override(
+    module_name = "rattle",
+    path = "../../rattle/rattle",
+)

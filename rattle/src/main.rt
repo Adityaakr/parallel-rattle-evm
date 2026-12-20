@@ -1,0 +1,50 @@
+//! Standalone verified x86-64 Linux ELF binary entrypoint for `parallel-rattle-evm`.
+//!
+//! Exercises the verified EIP-7928 primitives (`accesses::latest_preceding`,
+//! `plan::reconstruct_slot`, and `together::validate_slot_write`) and exits with
+//! status `0` once all checks pass.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use parallel_rattle_evm::accesses::{latest_preceding, IndexedChange};
+use parallel_rattle_evm::plan::reconstruct_slot;
+use parallel_rattle_evm::together::validate_slot_write;
+
+#[total]
+fn verify_sample_block() -> u8 {
+    // Strictly ordered EIP-7928 change list across indices 0 (pre-exec), 1, 4, and 9 (post-exec).
+    let changes: [IndexedChange; 4] = [
+        IndexedChange { index: 0, value: 100 },
+        IndexedChange { index: 1, value: 600 },
+        IndexedChange { index: 4, value: 900 },
+        IndexedChange { index: 9, value: 950 },
+    ];
+
+    // Reconstruct pre-states before tx #1, tx #4, tx #6, and final state (index 10).
+    let pre_1 = reconstruct_slot(50, &changes, 1);
+    let pre_4 = reconstruct_slot(50, &changes, 4);
+    let pre_6 = reconstruct_slot(50, &changes, 6);
+    let post_final = reconstruct_slot(50, &changes, 10);
+
+    let ok_lookup = match latest_preceding(&changes, 4) {
+        Some(c) => c.index == 1 && c.value == 600,
+        None => false,
+    };
+
+    let ok_writes = validate_slot_write(&changes, 1, Some(600))
+        && validate_slot_write(&changes, 2, None)
+        && validate_slot_write(&changes, 9, Some(950))
+        && !validate_slot_write(&changes, 4, Some(901));
+
+    if pre_1 == 100 && pre_4 == 600 && pre_6 == 900 && post_final == 950 && ok_lookup && ok_writes {
+        0
+    } else {
+        1
+    }
+}
+
+#[never_panics]
+fn main() -> u8 {
+    verify_sample_block()
+}

@@ -1,6 +1,19 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 
 rattle_library(
     name = "parallel_rattle_evm",
     deps = ["@rattle//library/std"],
+)
+
+# Compiles and proves the standalone x86-64 Linux ELF binary (with .verdict certificate).
+# Build on x86-64 Linux (AVX2) with:
+#   bazel build //:parallel_rattle_evm_elf
+rattle_binary(
+    name = "parallel_rattle_evm_elf",
+    root = "src/main.rt",
+    srcs = ["src/main.rt"],
+    deps = [
+        ":parallel_rattle_evm",
+        "@rattle//library/std",
+    ],
 )

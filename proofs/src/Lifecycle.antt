@@ -1,0 +1,198 @@
+-- Full 3-Phase EIP-7928 Block Lifecycle Proof (`Lifecycle.antt`)
+--
+-- Extends `Together.antt` to the exact EIP-7928 block execution timeline:
+--   * `block_access_index = 0`      : Pre-execution system calls (EIP-4788 / EIP-2935)
+--   * `block_access_index = 1 .. n` : Block transactions executed in parallel
+--   * `block_access_index = n + 1`  : Post-execution system calls / EIP-4895 withdrawals
+--   * Final post-block state        : `reconstruct s0 bal (n + 2)`
+--
+-- Proves that when all three phases run concurrently against their reconstructed
+-- pre-states and pass BAL validation, every transaction receipt AND the final
+-- post-withdrawal world state are identical to sequential 3-phase execution.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from parallel_rattle_evm.Plan use
+    BAL, BALSorted, State, WriteSet, apply_writes, bal_writes_at, reconstruct
+from parallel_rattle_evm.Together use
+    ExecFn, Outcome, ParValidated, par_outcome, par_prestate_eq_seq_state, seq_state
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- System-call transition function (pre-execution at index `0` or post-execution withdrawals at `n + 1`).
+abbrev pub SysCallFn : Type 0 → Type 0 → Type 0
+SysCallFn Loc Val = State Loc Val → WriteSet Loc Val
+
+-- Unified EIP-7928 step dispatcher over indices `0 .. n + 1`:
+--   * index `0`       -> `pre_exec` (receipt = `none`)
+--   * index `suc k` with `k < n` -> `exec s (txs k)` (receipt = `some r`)
+--   * index `suc k` with `n <= k` -> `post_exec` (receipt = `none`)
+abbrev pub eip7928_step :
+    {Loc Val Tx Receipt : Type 0}
+    → SysCallFn Loc Val
+    → ExecFn Loc Val Tx Receipt
+    → (ℕ → Tx)
+    → SysCallFn Loc Val
+    → ℕ
+    → State Loc Val → ℕ → Outcome Loc Val (Option Receipt)
+eip7928_step pre_exec exec txs post_exec n s zero =
+  record { receipt = none; writes = pre_exec s }
+eip7928_step pre_exec exec txs post_exec n s (suc k) =
+  cond (ltb k n)
+    (let o = exec s (txs k) in record { receipt = some o.receipt; writes = o.writes })
+    (record { receipt = none; writes = post_exec s })
+
+-- Explicit 3-phase sequential block execution:
+--   1. Apply pre-execution system calls (`index 0`) to `s0`
+--   2. Execute transactions `0 .. n-1` sequentially
+--   3. Apply post-execution withdrawals (`index n + 1`) to the post-tx state
+abbrev pub seq_after_pre :
+    {Loc Val : Type 0} → SysCallFn Loc Val → State Loc Val → State Loc Val
+seq_after_pre pre_exec s0 = apply_writes s0 (pre_exec s0)
+
+abbrev pub seq_after_txs :
+    {Loc Val Tx Receipt : Type 0}
+    → SysCallFn Loc Val → ExecFn Loc Val Tx Receipt → (ℕ → Tx) → State Loc Val → ℕ → State Loc Val
+seq_after_txs pre_exec exec txs s0 k = seq_state exec (seq_after_pre pre_exec s0) txs k
+
+abbrev pub seq_lifecycle_final :
+    {Loc Val Tx Receipt : Type 0}
+    → SysCallFn Loc Val → ExecFn Loc Val Tx Receipt → (ℕ → Tx) → SysCallFn Loc Val
+    → State Loc Val → ℕ → State Loc Val
+seq_lifecycle_final pre_exec exec txs post_exec s0 n =
+  let post_tx = seq_after_txs pre_exec exec txs s0 n in
+  apply_writes post_tx (post_exec post_tx)
+
+-- Validation certificate for a full 3-phase EIP-7928 block:
+--   * `sorted`: strictly ascending BAL across every location
+--   * `pre_match`: index `0` pre-exec system call writes match `bal`
+--   * `tx_match`: indices `1 .. n` parallel transaction writes match `bal`
+--   * `post_match`: index `n + 1` post-exec withdrawal writes match `bal`
+pub record LifecycleValidated
+    (Loc Val Tx Receipt : Type 0)
+    (pre_exec : SysCallFn Loc Val)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (txs : ℕ → Tx)
+    (post_exec : SysCallFn Loc Val)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (n : ℕ) : Type 0 where
+  pub sorted : BALSorted bal
+  pub pre_match : (loc : Loc) → bal_writes_at bal 0 loc ≡ pre_exec (reconstruct s0 bal 0) loc
+  pub tx_match :
+      (k : ℕ) → k < n → (loc : Loc)
+      → bal_writes_at bal (suc k) loc ≡ (exec (reconstruct s0 bal (suc k)) (txs k)).writes loc
+  pub post_match :
+      (loc : Loc) → bal_writes_at bal (suc n) loc ≡ post_exec (reconstruct s0 bal (suc n)) loc
+
+-- Lift `LifecycleValidated` into a `ParValidated` certificate over the `n + 2` unified steps.
+lifecycle_to_par_validated :
+    {Loc Val Tx Receipt : Type 0}
+    (pre_exec : SysCallFn Loc Val)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (txs : ℕ → Tx)
+    (post_exec : SysCallFn Loc Val)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (n : ℕ)
+    → LifecycleValidated Loc Val Tx Receipt pre_exec exec txs post_exec s0 bal n
+    → ParValidated Loc Val ℕ (Option Receipt)
+        (eip7928_step pre_exec exec txs post_exec n) s0 bal (λ i. i) (suc (suc n))
+lifecycle_to_par_validated {Loc} pre_exec exec txs post_exec s0 bal n v =
+  record {
+    sorted = v.sorted;
+    writes_match = go;
+  }
+  where
+    go :
+        (t : ℕ) → t < suc (suc n) → (loc : Loc)
+        → bal_writes_at bal t loc
+          ≡ (par_outcome (eip7928_step pre_exec exec txs post_exec n) s0 bal (λ i. i) t).writes loc
+    go zero _ loc = v.pre_match loc
+    go (suc k) hlt loc =
+      let cases : (k < n) ⊎ (n ≤ k) = omega in
+      elim cases
+        [ inl hk_lt ↦
+            let tr : ltb k n ≡ true = (ltb-eq-true_iff k n).1 hk_lt in
+            rw tr (v.tx_match k hk_lt loc)
+        | inr hk_ge ↦
+            let f : ltb k n ≡ false = (ltb-eq-false_iff k n).1 hk_ge in
+            let eq_kn : k ≡ n = omega in
+            rw (f, eq_kn) (v.post_match loc)
+        ]
+
+-- Helper: the unified step sequence after `suc k` steps (`k <= n`) equals `seq_after_txs ... k`.
+seq_step_eq_after_txs :
+    {Loc Val Tx Receipt : Type 0}
+    (pre_exec : SysCallFn Loc Val)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (txs : ℕ → Tx)
+    (post_exec : SysCallFn Loc Val)
+    (s0 : State Loc Val)
+    (n : ℕ)
+    (k : ℕ) → k ≤ n
+    → seq_state (eip7928_step pre_exec exec txs post_exec n) s0 (λ i. i) (suc k)
+      ≡ seq_after_txs pre_exec exec txs s0 k
+seq_step_eq_after_txs pre_exec exec txs post_exec s0 n zero _ = refl
+seq_step_eq_after_txs pre_exec exec txs post_exec s0 n (suc k) hle =
+  let ih = seq_step_eq_after_txs pre_exec exec txs post_exec s0 n k omega in
+  let tr : ltb k n ≡ true = (ltb-eq-true_iff k n).1 omega in
+  rw tr (ap (λ s. apply_writes s (exec s (txs k)).writes) ih)
+
+-- Theorem 4a (Full 3-Phase EIP-7928 Transaction Outcome Equivalence):
+-- For every transaction `k < n` (at `block_access_index = suc k`), parallel execution
+-- against `reconstruct s0 bal (suc k)` produces the exact same `Outcome` as
+-- sequential 3-phase execution (`seq_after_txs ... k`).
+pub lifecycle_tx_outcome_eq :
+    {Loc Val Tx Receipt : Type 0}
+    (pre_exec : SysCallFn Loc Val)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (txs : ℕ → Tx)
+    (post_exec : SysCallFn Loc Val)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (n : ℕ)
+    → LifecycleValidated Loc Val Tx Receipt pre_exec exec txs post_exec s0 bal n
+    → (k : ℕ) → k < n
+    → exec (reconstruct s0 bal (suc k)) (txs k)
+      ≡ exec (seq_after_txs pre_exec exec txs s0 k) (txs k)
+lifecycle_tx_outcome_eq pre_exec exec txs post_exec s0 bal n v k hlt =
+  let pv = lifecycle_to_par_validated pre_exec exec txs post_exec s0 bal n v in
+  let st_eq =
+        par_prestate_eq_seq_state
+          (eip7928_step pre_exec exec txs post_exec n) s0 bal (λ i. i) (suc (suc n)) pv (suc k) omega
+        ∙ seq_step_eq_after_txs pre_exec exec txs post_exec s0 n k omega in
+  ap (λ s. exec s (txs k)) st_eq
+
+-- Theorem 4b (Full 3-Phase EIP-7928 Final Post-Withdrawal State Equivalence):
+-- Reconstructing the final state from `(s0, bal)` at `n + 2` produces the EXACT
+-- same world state as running:
+--   1. Pre-execution system calls (`index 0`, EIP-4788 / EIP-2935)
+--   2. All `n` transactions sequentially (`indices 1..=n`)
+--   3. Post-execution validator withdrawals (`index n + 1`, EIP-4895)
+pub lifecycle_final_state_eq :
+    {Loc Val Tx Receipt : Type 0}
+    (pre_exec : SysCallFn Loc Val)
+    (exec : ExecFn Loc Val Tx Receipt)
+    (txs : ℕ → Tx)
+    (post_exec : SysCallFn Loc Val)
+    (s0 : State Loc Val)
+    (bal : BAL Loc Val)
+    (n : ℕ)
+    → LifecycleValidated Loc Val Tx Receipt pre_exec exec txs post_exec s0 bal n
+    → reconstruct s0 bal (suc (suc n))
+      ≡ seq_lifecycle_final pre_exec exec txs post_exec s0 n
+lifecycle_final_state_eq pre_exec exec txs post_exec s0 bal n v =
+  let pv = lifecycle_to_par_validated pre_exec exec txs post_exec s0 bal n v in
+  let h_all =
+        par_prestate_eq_seq_state
+          (eip7928_step pre_exec exec txs post_exec n) s0 bal (λ i. i) (suc (suc n)) pv (suc (suc n)) omega in
+  let f : ltb n n ≡ false = (ltb-eq-false_iff n n).1 omega in
+  let h_post_tx = seq_step_eq_after_txs pre_exec exec txs post_exec s0 n n omega in
+  let h_step :
+        seq_state (eip7928_step pre_exec exec txs post_exec n) s0 (λ i. i) (suc (suc n))
+        ≡ seq_lifecycle_final pre_exec exec txs post_exec s0 n =
+        rw f (ap (λ s. apply_writes s (post_exec s)) h_post_tx) in
+  h_all ∙ h_step

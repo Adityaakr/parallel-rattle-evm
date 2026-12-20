@@ -1,0 +1,42 @@
+-- AnTT specifications for the Rattle `parallel_rattle_evm` crate (`rattle/specs/Lib.antt`).
+-- Matches the machine-checked definitions in `proofs/src/Accesses.antt` & `proofs/src/Plan.antt`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ℕ, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.parallel_rattle_evm.types use accesses-IndexedChange
+
+-- Strictly sorted change list invariant over Rattle `IndexedChange` values.
+pub data SortedFrom : ℕ → List accesses-IndexedChange → Type 0 where
+  sf_nil : (lo : ℕ) → SortedFrom lo []
+  sf_cons :
+      (lo : ℕ) (c : accesses-IndexedChange) (xs : List accesses-IndexedChange)
+      → lo ≤ c.index → SortedFrom (suc c.index) xs → SortedFrom lo (c ∷ xs)
+
+abbrev pub StrictlySorted : List accesses-IndexedChange → Type 0
+StrictlySorted xs = SortedFrom 0 xs
+
+-- Latest change strictly preceding `tx_index`.
+abbrev pub latest_preceding : List accesses-IndexedChange → ℕ → Option accesses-IndexedChange
+latest_preceding [] _ = None
+latest_preceding (c ∷ xs) tx_index =
+  cond (ltb c.index tx_index)
+    (elim (latest_preceding xs tx_index)
+      [ None ↦ Some c
+      | Some d ↦ Some d
+      ])
+    None
+
+-- Exact-index post-value lookup at `block_access_index == tx_index`.
+abbrev pub change_at : List accesses-IndexedChange → ℕ → Option ℕ
+change_at [] _ = None
+change_at (c ∷ xs) tx_index =
+  cond (eqb c.index tx_index) (Some c.value) (change_at xs tx_index)
+
+-- Reconstruct a single slot's pre-state value before `tx_index`.
+abbrev pub reconstruct_slot : ℕ → List accesses-IndexedChange → ℕ → ℕ
+reconstruct_slot base xs tx_index =
+  elim (latest_preceding xs tx_index)
+    [ None ↦ base
+    | Some c ↦ c.value
+    ]
