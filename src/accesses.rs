@@ -66,7 +66,7 @@ pub fn latest_preceding<V>(
     latest_preceding_entry(changes, tx_index).map(|c| &c.value)
 }
 
-/// Reference linear-scan specification matching the recursive AnTT definition
+/// Reference linear-scan specification (`O(m)`) matching the recursive AnTT definition
 /// `latest_preceding_spec` in `proofs/src/Accesses.antt`.
 pub fn latest_preceding_spec<V>(
     changes: &[IndexedChange<V>],
@@ -79,6 +79,54 @@ pub fn latest_preceding_spec<V>(
         }
     }
     best
+}
+
+/// `O(1)` amortized monotonic cursor for answering a non-decreasing sequence of
+/// `tx_index` queries (`t_1 <= t_2 <= ... <= t_q`) over a strictly sorted change list.
+///
+/// While `latest_preceding_entry` achieves the optimal `O(log m)` comparison-model
+/// bound for arbitrary random-access queries with zero preprocessing, batch pre-state
+/// planners that walk transactions in ascending order (`0, 1, ..., n+1`) can advance
+/// a cursor monotonically across `changes` in `O(m + q)` total time (`O(1)` amortized
+/// per query, `O(1)` extra space).
+#[derive(Clone, Debug)]
+pub struct PrecedingCursor<'a, V> {
+    changes: &'a [IndexedChange<V>],
+    pos: usize,
+    last_query: BlockAccessIndex,
+}
+
+impl<'a, V> PrecedingCursor<'a, V> {
+    pub fn new(changes: &'a [IndexedChange<V>]) -> Self {
+        debug_assert!(
+            is_strictly_sorted(changes),
+            "PrecedingCursor requires strictly sorted change indices"
+        );
+        Self {
+            changes,
+            pos: 0,
+            last_query: 0,
+        }
+    }
+
+    /// Return the latest change strictly preceding `tx_index` in `O(1)` amortized time.
+    ///
+    /// Requires non-decreasing `tx_index` calls; falls back cleanly to binary search if
+    /// a caller queries out of order.
+    pub fn next_preceding(&mut self, tx_index: BlockAccessIndex) -> Option<&'a IndexedChange<V>> {
+        if tx_index < self.last_query {
+            return latest_preceding_entry(self.changes, tx_index);
+        }
+        self.last_query = tx_index;
+        while self.pos < self.changes.len() && self.changes[self.pos].index < tx_index {
+            self.pos += 1;
+        }
+        if self.pos == 0 {
+            None
+        } else {
+            Some(&self.changes[self.pos - 1])
+        }
+    }
 }
 
 /// Exact-index lookup: returns the value written at `block_access_index == tx_index`,

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 470" width="1180" height="470">
+  <defs>
+    <pattern id="d3" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#d6d3cb"/>
+    </pattern>
+    <pattern id="hg" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#059669" stroke-opacity="0.16" stroke-width="2"/>
+    </pattern>
+    <pattern id="hr" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#64748b" stroke-opacity="0.15" stroke-width="2"/>
+    </pattern>
+    <style>
+      .title { font: 700 22px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .col-h { font: 700 18px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; }
+      .item-t { font: 700 14.5px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .item-s { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+      .vs { font: 700 20px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #b45309; }
+    </style>
+  </defs>
+
+  <rect x="4" y="4" width="1172" height="462" rx="18" fill="#fdfcf8" stroke="#1e1e1e" stroke-width="2.5"/>
+  <rect x="12" y="12" width="1156" height="446" rx="14" fill="url(#d3)"/>
+
+  <rect x="28" y="20" width="660" height="36" rx="10" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2"/>
+  <text x="44" y="45" class="title">What parallel-rattle-evm Has That Standard Engines Don't</text>
+
+  <!-- Left Column: Typical Parallel EVM -->
+  <rect x="34" y="76" width="520" height="366" rx="16" fill="#1e1e1e" fill-opacity="0.10"/>
+  <rect x="30" y="72" width="520" height="366" rx="16" fill="#f1f5f9" stroke="#475569" stroke-width="2.2"/>
+  <rect x="30" y="72" width="520" height="44" rx="14" fill="#e2e8f0" stroke="#475569" stroke-width="2"/>
+  <rect x="30" y="72" width="520" height="44" rx="14" fill="url(#hr)"/>
+  <text x="290" y="100" text-anchor="middle" class="col-h" style="fill:#334155;">Standard Parallel EVM / Normal Rust Engine</text>
+
+  <g transform="translate(48, 132)">
+    <text x="0" y="16" class="item-t">1. Correctness via finite unit tests &amp; fuzzers</text>
+    <text x="16" y="34" class="item-s">Checks sample blocks; edge cases can still slip through</text>
+
+    <text x="0" y="68" class="item-t">2. Hot-slot conflicts cause aborts &amp; rollbacks</text>
+    <text x="16" y="86" class="item-s">Optimistic Block-STM re-runs dependent AMM / ERC-20 txs</text>
+
+    <text x="0" y="120" class="item-t">3. Optimized lookup left unverified</text>
+    <text x="16" y="138" class="item-s">Runtime bounds checks &amp; debug_assert! only</text>
+
+    <text x="0" y="172" class="item-t">4. System calls serialized at block boundaries</text>
+    <text x="16" y="190" class="item-s">EIP-4788 / EIP-4895 wait before &amp; after tx loop</text>
+
+    <text x="0" y="224" class="item-t">5. Heavy dependency tree &amp; unverified LLVM backend</text>
+    <text x="16" y="242" class="item-s">Dozens of crates; no proof down to machine code</text>
+
+    <text x="0" y="276" class="item-t">6. Static CLI logs only</text>
+    <text x="16" y="294" class="item-s">Hard to inspect pre-state reconstruction or BAL attacks</text>
+  </g>
+
+  <!-- VS Badge -->
+  <circle cx="590" cy="255" r="24" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2.4"/>
+  <text x="590" y="262" text-anchor="middle" class="vs">VS</text>
+
+  <!-- Right Column: parallel-rattle-evm -->
+  <rect x="634" y="76" width="520" height="366" rx="16" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="630" y="72" width="520" height="366" rx="16" fill="#ecfdf5" stroke="#047857" stroke-width="2.5"/>
+  <rect x="630" y="72" width="520" height="44" rx="14" fill="#d1fae5" stroke="#047857" stroke-width="2.2"/>
+  <rect x="630" y="72" width="520" height="44" rx="14" fill="url(#hg)"/>
+  <text x="890" y="100" text-anchor="middle" class="col-h" style="fill:#047857;">✓ parallel-rattle-evm (EIP-7928 + Rattle / AnTT)</text>
+
+  <g transform="translate(648, 132)">
+    <text x="0" y="16" class="item-t" style="fill:#065f46;">✓ 1. Machine-checked universal proof (57/57 AnTT)</text>
+    <text x="18" y="34" class="item-s">Proved for ALL blocks &amp; ANY deterministic EVM (0 holes, 0 axioms)</text>
+
+    <text x="0" y="68" class="item-t" style="fill:#065f46;">✓ 2. Zero-rollback parallelism even on hot slots</text>
+    <text x="18" y="86" class="item-s">EIP-7928 BAL pre-state lets RAW/WAR/WAW txs run concurrently</text>
+
+    <text x="0" y="120" class="item-t" style="fill:#065f46;">✓ 3. O(log m) binary search proved + O(1) cursor</text>
+    <text x="18" y="138" class="item-s">BinarySearch.antt proves bsearch ≡ spec; Rattle drops bounds checks</text>
+
+    <text x="0" y="172" class="item-t" style="fill:#065f46;">✓ 4. Full 3-phase 0..n+1 lifecycle runs in parallel</text>
+    <text x="18" y="190" class="item-s">Index 0 (EIP-4788/2935) &amp; n+1 (withdrawals) proved in Lifecycle.antt</text>
+
+    <text x="0" y="224" class="item-t" style="fill:#065f46;">✓ 5. Zero-dep Keccak/RLP/SSZ + Rattle x86-64 ELF path</text>
+    <text x="18" y="242" class="item-s">0 external crates; Bazel rattle_binary emits verified Linux ELF</text>
+
+    <text x="0" y="276" class="item-t" style="fill:#065f46;">✓ 6. Live Excalidraw lab wired to real AnTT kernel</text>
+    <text x="18" y="294" class="item-s">Inject 6 BAL attacks, trace bsearch, run antt check in browser</text>
+  </g>
+</svg>

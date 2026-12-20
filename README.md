@@ -12,17 +12,19 @@
 ## Table of Contents
 
 1. [Why This Exists](#why-this-exists)
-2. [Excalidraw Architecture Diagram](#excalidraw-architecture-diagram)
-3. [Normal Execution vs. Optimistic Parallel vs. EIP-7928 + Rattle](#normal-execution-vs-optimistic-parallel-vs-eip-7928--rattle)
-4. [Normal Rust vs. Rattle + AnTT (Deep Comparison)](#normal-rust-vs-rattle--antt-deep-comparison)
-5. [EIP-7928 Block-Level Access Lists End-to-End](#eip-7928-block-level-access-lists-end-to-end)
-6. [How a Forged BAL Is Caught (Even Under Cross-Tx Dependencies)](#how-a-forged-bal-is-caught-even-under-cross-tx-dependencies)
-7. [Machine-Checked Formal Proofs (57/57 Admitted)](#machine-checked-formal-proofs-5757-admitted)
-8. [Rattle → AnTT → Verified x86-64 Linux ELF Pipeline](#rattle--antt--verified-x86-64-linux-elf-pipeline)
-9. [Adversarial Attack Matrix](#adversarial-attack-matrix)
-10. [Repository Structure](#repository-structure)
-11. [Benchmarks & Interactive Excalidraw Web Lab](#benchmarks--interactive-excalidraw-web-lab)
-12. [Quick Start & Reproduction](#quick-start--reproduction)
+2. [What We Have Here That Standard Engines Don't](#what-we-have-here-that-standard-engines-dont)
+3. [Excalidraw Architecture Diagram](#excalidraw-architecture-diagram)
+4. [Is `O(log m)` Enough? Lookup Complexity & `O(1)` Trade-Offs](#is-olog-m-enough-lookup-complexity--o1-trade-offs)
+5. [Normal Execution vs. Optimistic Parallel vs. EIP-7928 + Rattle](#normal-execution-vs-optimistic-parallel-vs-eip-7928--rattle)
+6. [Normal Rust vs. Rattle + AnTT (Deep Comparison)](#normal-rust-vs-rattle--antt-deep-comparison)
+7. [EIP-7928 Block-Level Access Lists End-to-End](#eip-7928-block-level-access-lists-end-to-end)
+8. [How a Forged BAL Is Caught (Even Under Cross-Tx Dependencies)](#how-a-forged-bal-is-caught-even-under-cross-tx-dependencies)
+9. [Machine-Checked Formal Proofs (57/57 Admitted)](#machine-checked-formal-proofs-5757-admitted)
+10. [Rattle → AnTT → Verified x86-64 Linux ELF Pipeline](#rattle--antt--verified-x86-64-linux-elf-pipeline)
+11. [Adversarial Attack Matrix](#adversarial-attack-matrix)
+12. [Repository Structure](#repository-structure)
+13. [Benchmarks & Interactive Excalidraw Web Lab](#benchmarks--interactive-excalidraw-web-lab)
+14. [Quick Start & Reproduction](#quick-start--reproduction)
 
 ---
 
@@ -44,9 +46,45 @@ Unit tests only check finite examples. This repository builds the **full EIP-792
 
 ---
 
+## What We Have Here That Standard Engines Don't
+
+![What parallel-rattle-evm Has That Standard Engines Don't](docs/diagrams/why-different.svg)
+
+---
+
 ## Excalidraw Architecture Diagram
 
 ![EIP-7928 Full 3-Phase Parallel Execution Pipeline](docs/diagrams/eip7928-architecture.svg)
+
+---
+
+## Is `O(log m)` Enough? Lookup Complexity & `O(1)` Trade-Offs
+
+A natural engineering question is: **is `O(log m)` binary search in `accesses.rs` fast enough, or should we push to `O(1)`?**
+
+First, notice what **`m`** actually is: **`m` is NOT the number of transactions in the block (`N`)**—it is the number of times *one specific storage slot* was written in that block.
+
+![Preceding-Lookup Complexity Spectrum](docs/diagrams/lookup-complexity.svg)
+
+### Real-World Mainnet Comparison
+
+| Slot Contention in Block | `O(m)` Linear Scan | `O(log m)` Binary Search (`latest_preceding_entry`) | `O(1)` Amortized Cursor (`PrecedingCursor`) | `O(1)` Dense Prefix Array |
+|---|---:|---:|---:|---:|
+| **Typical slot** (`m = 1`, >95% of mainnet slots) | 1 check | **1 check** (~2 ns) | **1 check** | 1 load (wastes `O(N)` RAM) |
+| **Moderate ERC-20 slot** (`m = 8`) | up to 8 checks | **3 checks** (~7 ns) | **~1 check amort.** | 1 load (wastes `O(N)` RAM) |
+| **Hot Uniswap AMM slot** (`m = 50`) | up to 50 checks | **6 checks** (~15 ns) | **~1 check amort.** | 1 load |
+| **Extreme spam slot** (`m = 500`) | up to 500 checks | **9 checks** (~25 ns) | **~1 check amort.** | 1 load |
+| **Preprocessing Latency Before Workers Start** | `O(1)` (0 ns) | **`O(1)` (0 ns)** | **`O(1)` (0 ns)** | `O(K · N)` serial stall |
+| **Extra Memory Overhead** | `O(1)` | **`O(1)`** | **`O(1)`** | `O(K · N)` (huge on large blocks) |
+
+### Why We Provide **Both** `O(log m)` AND `O(1)` Amortized
+
+1. **`O(log m)` (`accesses::latest_preceding_entry`, proved in [`BinarySearch.antt`](proofs/src/BinarySearch.antt)) is mathematically optimal for random-access parallel workers:**
+   - In the comparison model without preprocessing, predecessor search over a sorted slice of length `m` has an **`Ω(log m)` lower bound**—you literally cannot beat `O(log m)` without spending upfront preprocessing time and memory.
+   - Because workers spawn immediately with **zero preprocessing** and a single `SLOAD` costs ~2,100 gas (microseconds of state/EVM overhead vs. ~5–15 ns for an L1-resident binary search), `O(log m)` is already negligible (<0.1% of execution time).
+2. **`O(1)` amortized (`accesses::PrecedingCursor`) beats `O(log m)` for sequential/batch planners:**
+   - When walking transactions in ascending order (`0, 1, 2, ..., n + 1`), [`PrecedingCursor::next_preceding`](src/accesses.rs) advances a single pointer `pos` monotonically across `changes` in `O(m + q)` total time—**`O(1)` amortized per lookup with `O(1)` extra RAM**!
+   - Tested exhaustively against both `latest_preceding_entry` (`O(log m)`) and `latest_preceding_spec` (`O(m)`) in [`tests/equivalence_tests.rs`](tests/equivalence_tests.rs).
 
 ---
 

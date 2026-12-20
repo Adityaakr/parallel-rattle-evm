@@ -1,5 +1,6 @@
 use parallel_rattle_evm::accesses::{
     change_at, is_strictly_sorted, latest_preceding, latest_preceding_entry, latest_preceding_spec,
+    PrecedingCursor,
 };
 use parallel_rattle_evm::bal::{
     AccountChanges, BalInvariantError, BlockAccessList, IndexedChange, SlotChanges,
@@ -62,10 +63,13 @@ fn accesses_binary_search_matches_linear_spec_exhaustively() {
             }
         }
         assert!(is_strictly_sorted(&changes));
+        let mut cursor = PrecedingCursor::new(&changes);
         for query in 0..=9u64 {
             let got = latest_preceding_entry(&changes, query);
             let expected = latest_preceding_spec(&changes, query);
+            let cursor_got = cursor.next_preceding(query);
             assert_eq!(got, expected, "mask={mask:#b}, query={query}");
+            assert_eq!(cursor_got, expected, "cursor mismatch mask={mask:#b}, query={query}");
             if let Some(entry) = got {
                 assert!(entry.index < query);
                 for other in &changes {

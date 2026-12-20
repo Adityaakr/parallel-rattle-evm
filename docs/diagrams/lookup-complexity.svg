@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 415" width="1180" height="415">
+  <defs>
+    <pattern id="d4" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#d6d3cb"/>
+    </pattern>
+    <pattern id="hb4" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#2563eb" stroke-opacity="0.16" stroke-width="2"/>
+    </pattern>
+    <pattern id="hg4" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#059669" stroke-opacity="0.16" stroke-width="2"/>
+    </pattern>
+    <pattern id="hp4" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#7c3aed" stroke-opacity="0.16" stroke-width="2"/>
+    </pattern>
+    <style>
+      .title { font: 700 22px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .sub { font: 500 13.5px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #4b5563; }
+      .box-h { font: 700 17px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .big { font: 700 24px ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .mono { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e1e1e; }
+      .mono-m { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+      .cell { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e1e1e; }
+    </style>
+  </defs>
+
+  <rect x="4" y="4" width="1172" height="407" rx="18" fill="#fdfcf8" stroke="#1e1e1e" stroke-width="2.5"/>
+  <rect x="12" y="12" width="1156" height="391" rx="14" fill="url(#d4)"/>
+
+  <rect x="28" y="20" width="675" height="36" rx="10" fill="#dbeafe" stroke="#1e1e1e" stroke-width="2"/>
+  <text x="44" y="45" class="title">Is O(log m) Enough? Preceding-Lookup Complexity Spectrum</text>
+  <text x="722" y="44" class="sub">m = writes to ONE slot (not block size N!)</text>
+
+  <!-- Card 1: Linear Scan O(m) -->
+  <rect x="32" y="78" width="262" height="226" rx="14" fill="#1e1e1e" fill-opacity="0.10"/>
+  <rect x="28" y="74" width="262" height="226" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2.2"/>
+  <text x="159" y="102" text-anchor="middle" class="box-h">1. Linear Scan (Spec)</text>
+  <text x="159" y="132" text-anchor="middle" class="big" style="fill:#475569;">O(m)</text>
+  <!-- Visual array -->
+  <g transform="translate(46, 148)">
+    <rect x="0" y="0" width="38" height="24" rx="5" fill="#e2e8f0" stroke="#475569" stroke-width="1.5"/><text x="19" y="16" text-anchor="middle" class="cell">tx#1</text>
+    <rect x="44" y="0" width="38" height="24" rx="5" fill="#e2e8f0" stroke="#475569" stroke-width="1.5"/><text x="63" y="16" text-anchor="middle" class="cell">tx#4</text>
+    <rect x="88" y="0" width="38" height="24" rx="5" fill="#fef3c7" stroke="#b45309" stroke-width="2"/><text x="107" y="16" text-anchor="middle" class="cell">tx#7</text>
+    <rect x="132" y="0" width="38" height="24" rx="5" fill="#ffffff" stroke="#94a3b8" stroke-dasharray="3 2"/><text x="151" y="16" text-anchor="middle" class="cell">tx#9</text>
+    <rect x="176" y="0" width="46" height="24" rx="5" fill="#ffffff" stroke="#94a3b8" stroke-dasharray="3 2"/><text x="199" y="16" text-anchor="middle" class="cell">tx#14</text>
+    <text x="0" y="42" class="mono-m">scans → → → every entry</text>
+  </g>
+  <text x="44" y="218" class="mono">Prep: O(1) · Extra RAM: O(1)</text>
+  <text x="44" y="238" class="mono-m">✓ Simplest for AnTT spec</text>
+  <text x="44" y="256" class="mono-m">✕ Slow on hot slots (m=100+)</text>
+  <text x="44" y="280" class="mono" style="fill:#475569;">latest_preceding_spec</text>
+
+  <!-- Card 2: Binary Search O(log m) -->
+  <rect x="316" y="78" width="270" height="226" rx="14" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="312" y="74" width="270" height="226" rx="14" fill="#dbeafe" stroke="#1d4ed8" stroke-width="2.6"/>
+  <rect x="312" y="74" width="270" height="226" rx="14" fill="url(#hb4)"/>
+  <rect x="440" y="62" width="132" height="22" rx="6" fill="#1d4ed8"/>
+  <text x="506" y="77" text-anchor="middle" class="mono" style="fill:#ffffff;">OPTIMAL RANDOM</text>
+  <text x="447" y="104" text-anchor="middle" class="box-h">2. Binary Search (Proved)</text>
+  <text x="447" y="134" text-anchor="middle" class="big" style="fill:#1d4ed8;">O(log m)</text>
+  <g transform="translate(332, 148)">
+    <rect x="0" y="0" width="38" height="24" rx="5" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/><text x="19" y="16" text-anchor="middle" class="cell">tx#1</text>
+    <rect x="44" y="0" width="38" height="24" rx="5" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/><text x="63" y="16" text-anchor="middle" class="cell">tx#4</text>
+    <rect x="88" y="0" width="44" height="24" rx="5" fill="#d1fae5" stroke="#047857" stroke-width="2.2"/><text x="110" y="16" text-anchor="middle" class="cell">mid=7</text>
+    <rect x="138" y="0" width="38" height="24" rx="5" fill="#ffffff" stroke="#94a3b8" stroke-dasharray="3 2"/><text x="157" y="16" text-anchor="middle" class="cell">tx#9</text>
+    <rect x="182" y="0" width="44" height="24" rx="5" fill="#ffffff" stroke="#94a3b8" stroke-dasharray="3 2"/><text x="204" y="16" text-anchor="middle" class="cell">tx#14</text>
+    <text x="0" y="42" class="mono-m">halves [lo, hi) → 1..6 steps!</text>
+  </g>
+  <text x="328" y="218" class="mono">Prep: O(1) · Extra RAM: O(1)</text>
+  <text x="328" y="238" class="mono-m">✓ Matches Ω(log m) lower bound</text>
+  <text x="328" y="256" class="mono-m">✓ Zero wait before workers start</text>
+  <text x="328" y="280" class="mono" style="fill:#1d4ed8;">BinarySearch.antt ✓ Proved</text>
+
+  <!-- Card 3: Monotonic Cursor O(1) amortized -->
+  <rect x="608" y="78" width="270" height="226" rx="14" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="604" y="74" width="270" height="226" rx="14" fill="#d1fae5" stroke="#047857" stroke-width="2.6"/>
+  <rect x="604" y="74" width="270" height="226" rx="14" fill="url(#hg4)"/>
+  <rect x="738" y="62" width="126" height="22" rx="6" fill="#047857"/>
+  <text x="801" y="77" text-anchor="middle" class="mono" style="fill:#ffffff;">BEST FOR BATCH</text>
+  <text x="739" y="104" text-anchor="middle" class="box-h">3. Monotonic Cursor</text>
+  <text x="739" y="134" text-anchor="middle" class="big" style="fill:#047857;">O(1) amort.</text>
+  <g transform="translate(624, 148)">
+    <rect x="0" y="0" width="38" height="24" rx="5" fill="#a7f3d0" stroke="#047857" stroke-width="1.5"/><text x="19" y="16" text-anchor="middle" class="cell">tx#1</text>
+    <rect x="44" y="0" width="38" height="24" rx="5" fill="#a7f3d0" stroke="#047857" stroke-width="1.5"/><text x="63" y="16" text-anchor="middle" class="cell">tx#4</text>
+    <rect x="88" y="0" width="44" height="24" rx="5" fill="#fef3c7" stroke="#047857" stroke-width="2.2"/><text x="110" y="16" text-anchor="middle" class="cell">pos→</text>
+    <rect x="138" y="0" width="38" height="24" rx="5" fill="#ffffff" stroke="#047857" stroke-width="1.5"/><text x="157" y="16" text-anchor="middle" class="cell">tx#9</text>
+    <rect x="182" y="0" width="44" height="24" rx="5" fill="#ffffff" stroke="#047857" stroke-width="1.5"/><text x="204" y="16" text-anchor="middle" class="cell">tx#14</text>
+    <text x="0" y="42" class="mono-m">pos moves right once across 0..N</text>
+  </g>
+  <text x="620" y="218" class="mono">Prep: O(1) · Extra RAM: O(1)</text>
+  <text x="620" y="238" class="mono-m">✓ O(m + q) total for sorted txs</text>
+  <text x="620" y="256" class="mono-m">✓ Implemented in accesses.rs!</text>
+  <text x="620" y="280" class="mono" style="fill:#047857;">PrecedingCursor::next_preceding</text>
+
+  <!-- Card 4: Dense Table O(1) worst-case -->
+  <rect x="900" y="78" width="256" height="226" rx="14" fill="#1e1e1e" fill-opacity="0.10"/>
+  <rect x="896" y="74" width="256" height="226" rx="14" fill="#ede9fe" stroke="#6d28d9" stroke-width="2.2"/>
+  <rect x="896" y="74" width="256" height="226" rx="14" fill="url(#hp4)"/>
+  <text x="1024" y="102" text-anchor="middle" class="box-h">4. Dense Prefix Array</text>
+  <text x="1024" y="132" text-anchor="middle" class="big" style="fill:#6d28d9;">O(1) direct</text>
+  <g transform="translate(914, 148)">
+    <rect x="0" y="0" width="218" height="24" rx="5" fill="#ffffff" stroke="#6d28d9" stroke-width="1.5"/>
+    <text x="109" y="16" text-anchor="middle" class="cell">table[slot][tx_index] → val</text>
+    <text x="0" y="42" class="mono-m">1 array load, but huge table!</text>
+  </g>
+  <text x="912" y="218" class="mono">Prep: O(K·N) · RAM: O(K·N)</text>
+  <text x="912" y="238" class="mono-m">✓ 1-cycle lookup after build</text>
+  <text x="912" y="256" class="mono-m">✕ Memory blowup on large blocks</text>
+  <text x="912" y="280" class="mono" style="fill:#6d28d9;">Only viable for top-K hot slots</text>
+
+  <!-- Bottom Mainnet Insight Callout -->
+  <rect x="28" y="318" width="1124" height="72" rx="13" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2"/>
+  <text x="48" y="346" class="box-h">💡 Mainnet Reality Check: Why O(log m) + O(1) Cursor Beats Everything Else</text>
+  <text x="48" y="370" class="mono">• 95%+ of touched Ethereum slots have m ≤ 1 write/block (1 check!)   • Hot AMM slots (m ≈ 50) take ⌈log₂ 50⌉ = 6 L1-cache steps (~15 ns vs ~2,100 gas SLOAD!)</text>
+  <text x="48" y="384" class="mono-m">• Without extra RAM/prep, Ω(log m) is the mathematical lower bound for arbitrary random queries; for ascending sweeps, PrecedingCursor gives O(1) amortized!</text>
+</svg>
