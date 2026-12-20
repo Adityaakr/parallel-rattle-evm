@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 430" width="1180" height="430">
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#d6d3cb"/>
+    </pattern>
+    <pattern id="hatch-blue" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#2563eb" stroke-opacity="0.16" stroke-width="2"/>
+    </pattern>
+    <pattern id="hatch-yellow" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#d97706" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="hatch-purple" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#7c3aed" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="hatch-green" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#059669" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="hatch-orange" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#ea580c" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <marker id="arr" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 2 10" fill="none" stroke="#1e1e1e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 2 10" fill="none" stroke="#047857" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 2 10" fill="none" stroke="#be123c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .title { font: 700 22px "Comic Sans MS", "Chalkboard SE", "Segoe Print", cursive, sans-serif; fill: #1e1e1e; }
+      .sub { font: 500 13.5px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #4b5563; }
+      .box-h { font: 700 16px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .mono { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e1e1e; }
+      .mono-m { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+      .note { font: 700 12.5px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Sketchbook Paper Frame -->
+  <rect x="4" y="4" width="1172" height="422" rx="18" fill="#fdfcf8" stroke="#1e1e1e" stroke-width="2.5"/>
+  <rect x="12" y="12" width="1156" height="406" rx="14" fill="url(#dots)"/>
+
+  <!-- Header -->
+  <rect x="28" y="22" width="525" height="36" rx="10" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2"/>
+  <text x="44" y="47" class="title">EIP-7928 Full 3-Phase Parallel Execution Pipeline</text>
+  <text x="572" y="46" class="sub">Every phase executes concurrently via pre-state reconstruction — then validates 1-to-1 against BAL</text>
+
+  <!-- Column 1: Inputs -->
+  <!-- S0 -->
+  <rect x="34" y="88" width="186" height="82" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="30" y="84" width="186" height="82" rx="13" fill="#ffffff" stroke="#1e1e1e" stroke-width="2.2"/>
+  <text x="123" y="110" text-anchor="middle" class="box-h">Initial WorldState S₀</text>
+  <text x="123" y="131" text-anchor="middle" class="mono-m">balances, nonces,</text>
+  <text x="123" y="149" text-anchor="middle" class="mono-m">code &amp; storage slots</text>
+
+  <!-- EIP-7928 BAL -->
+  <rect x="34" y="196" width="186" height="106" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="30" y="192" width="186" height="106" rx="13" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="30" y="192" width="186" height="106" rx="13" fill="url(#hatch-yellow)"/>
+  <text x="123" y="218" text-anchor="middle" class="box-h">EIP-7928 BAL</text>
+  <text x="123" y="239" text-anchor="middle" class="mono">strictly sorted ✓</text>
+  <text x="123" y="257" text-anchor="middle" class="mono-m">RLP → Keccak-256 hash</text>
+  <text x="123" y="275" text-anchor="middle" class="mono-m">SSZ → SHA-256 root</text>
+  <text x="123" y="291" text-anchor="middle" class="mono-m">indices: 0 .. n+1</text>
+
+  <!-- Header Hash Gate -->
+  <rect x="34" y="324" width="186" height="72" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="30" y="320" width="186" height="72" rx="13" fill="#ffe4e6" stroke="#be123c" stroke-width="2.2" stroke-dasharray="6 3"/>
+  <text x="123" y="346" text-anchor="middle" class="box-h" style="fill:#be123c;">Header Commitment</text>
+  <text x="123" y="366" text-anchor="middle" class="mono" style="fill:#be123c;">keccak256(rlp(BAL))</text>
+  <text x="123" y="382" text-anchor="middle" class="mono-m">mismatch ⇒ instant reject!</text>
+
+  <!-- Arrow from Header to BAL -->
+  <path d="M 123 320 L 123 302" fill="none" stroke="#be123c" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-red)"/>
+
+  <!-- Column 2: Plan + Accesses -->
+  <path d="M 218 125 C 248 125, 245 200, 272 206" fill="none" stroke="#1e1e1e" stroke-width="2.2" marker-end="url(#arr)"/>
+  <path d="M 218 245 L 272 232" fill="none" stroke="#1e1e1e" stroke-width="2.2" marker-end="url(#arr)"/>
+
+  <rect x="280" y="148" width="186" height="150" rx="15" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="276" y="144" width="186" height="150" rx="15" fill="#ede9fe" stroke="#1e1e1e" stroke-width="2.4"/>
+  <rect x="276" y="144" width="186" height="150" rx="15" fill="url(#hatch-purple)"/>
+  <text x="369" y="172" text-anchor="middle" class="box-h">plan.rs + accesses.rs</text>
+  <text x="369" y="194" text-anchor="middle" class="mono">latest_preceding(t)</text>
+  <text x="369" y="214" text-anchor="middle" class="mono-m">O(log m) binary search</text>
+  <text x="369" y="236" text-anchor="middle" class="mono-m">Reconstructs exact</text>
+  <text x="369" y="253" text-anchor="middle" class="mono-m">TxPreStateView(S₀, BAL, t)</text>
+  <text x="369" y="274" text-anchor="middle" class="note" style="fill:#6d28d9;">No waiting on tx 1..t-1!</text>
+
+  <!-- Column 3: Parallel Execution Lanes (3 phases concurrently!) -->
+  <!-- Lane 0: Index 0 Pre-Exec -->
+  <path d="M 464 195 C 498 195, 495 112, 530 112" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <rect x="538" y="80" width="212" height="64" rx="12" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="534" y="76" width="212" height="64" rx="12" fill="#ffedd5" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="534" y="76" width="212" height="64" rx="12" fill="url(#hatch-orange)"/>
+  <text x="640" y="100" text-anchor="middle" class="box-h">Index 0 · Pre-Exec SysCalls</text>
+  <text x="640" y="121" text-anchor="middle" class="mono-m">EIP-4788 BeaconRoot + EIP-2935</text>
+
+  <!-- Lane 1: Tx 1..k -->
+  <path d="M 464 215 C 498 215, 495 190, 530 190" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <rect x="538" y="158" width="212" height="64" rx="12" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="534" y="154" width="212" height="64" rx="12" fill="#dbeafe" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="534" y="154" width="212" height="64" rx="12" fill="url(#hatch-blue)"/>
+  <text x="640" y="178" text-anchor="middle" class="box-h">Worker Threads 1..W</text>
+  <text x="640" y="199" text-anchor="middle" class="mono">EVM(tx #1 .. tx #n)</text>
+
+  <!-- Lane 2: Tx batch 2 (contended RAW/WAR/WAW) -->
+  <path d="M 464 235 C 498 235, 495 266, 530 266" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <rect x="538" y="236" width="212" height="64" rx="12" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="534" y="232" width="212" height="64" rx="12" fill="#dbeafe" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="534" y="232" width="212" height="64" rx="12" fill="url(#hatch-blue)"/>
+  <text x="640" y="256" text-anchor="middle" class="box-h">Contested Slots + REVERTs</text>
+  <text x="640" y="277" text-anchor="middle" class="mono-m">RAW / WAR / WAW run in parallel!</text>
+
+  <!-- Lane 3: Index n+1 Post-Exec Withdrawals -->
+  <path d="M 464 258 C 498 258, 495 344, 530 344" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr)"/>
+  <rect x="538" y="314" width="212" height="64" rx="12" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="534" y="310" width="212" height="64" rx="12" fill="#ffedd5" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="534" y="310" width="212" height="64" rx="12" fill="url(#hatch-orange)"/>
+  <text x="640" y="334" text-anchor="middle" class="box-h">Index n+1 · Withdrawals</text>
+  <text x="640" y="355" text-anchor="middle" class="mono-m">EIP-4895 validator credits</text>
+
+  <!-- Converging arrows to together.rs -->
+  <path d="M 748 108 C 782 108, 780 198, 810 202" fill="none" stroke="#047857" stroke-width="2.2" marker-end="url(#arr-green)"/>
+  <path d="M 748 186 C 782 186, 780 214, 810 216" fill="none" stroke="#047857" stroke-width="2.2" marker-end="url(#arr-green)"/>
+  <path d="M 748 264 C 782 264, 780 232, 810 230" fill="none" stroke="#047857" stroke-width="2.2" marker-end="url(#arr-green)"/>
+  <path d="M 748 342 C 782 342, 780 248, 810 244" fill="none" stroke="#047857" stroke-width="2.2" marker-end="url(#arr-green)"/>
+
+  <!-- Column 4: together.rs Validator -->
+  <rect x="818" y="148" width="166" height="150" rx="15" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="814" y="144" width="166" height="150" rx="15" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2.4"/>
+  <rect x="814" y="144" width="166" height="150" rx="15" fill="url(#hatch-yellow)"/>
+  <text x="897" y="172" text-anchor="middle" class="box-h">together.rs</text>
+  <text x="897" y="194" text-anchor="middle" class="mono">Strict BAL Check</text>
+  <text x="897" y="216" text-anchor="middle" class="mono-m">1. reads ⊆ BAL</text>
+  <text x="897" y="235" text-anchor="middle" class="mono-m">2. writes == BAL[t]</text>
+  <text x="897" y="254" text-anchor="middle" class="mono-m">3. 0 phantom writes</text>
+  <text x="897" y="276" text-anchor="middle" class="note" style="fill:#b45309;">for all t ∈ 0..n+1</text>
+
+  <!-- Verdict Outputs -->
+  <path d="M 982 195 L 1014 162" fill="none" stroke="#047857" stroke-width="2.5" marker-end="url(#arr-green)"/>
+  <path d="M 982 250 L 1014 292" fill="none" stroke="#be123c" stroke-width="2.5" marker-end="url(#arr-red)"/>
+
+  <!-- Pass Box -->
+  <rect x="1022" y="102" width="136" height="114" rx="14" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="1018" y="98" width="136" height="114" rx="14" fill="#d1fae5" stroke="#047857" stroke-width="2.6"/>
+  <rect x="1018" y="98" width="136" height="114" rx="14" fill="url(#hatch-green)"/>
+  <text x="1086" y="128" text-anchor="middle" class="box-h" style="fill:#047857;">✓ ACCEPTED</text>
+  <text x="1086" y="150" text-anchor="middle" class="mono" style="fill:#047857;">Par == Seq</text>
+  <text x="1086" y="170" text-anchor="middle" class="mono-m">final state at n+2</text>
+  <text x="1086" y="190" text-anchor="middle" class="note" style="fill:#047857;">AnTT Q.E.D.!</text>
+
+  <!-- Reject Box -->
+  <rect x="1022" y="254" width="136" height="92" rx="14" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="1018" y="250" width="136" height="92" rx="14" fill="#ffe4e6" stroke="#be123c" stroke-width="2.4"/>
+  <text x="1086" y="280" text-anchor="middle" class="box-h" style="fill:#be123c;">✕ REJECTED</text>
+  <text x="1086" y="302" text-anchor="middle" class="mono-m">Forged / phantom /</text>
+  <text x="1086" y="320" text-anchor="middle" class="mono-m">unsorted BAL caught</text>
+</svg>

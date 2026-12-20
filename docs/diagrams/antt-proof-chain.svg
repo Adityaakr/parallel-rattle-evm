@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 340" width="1180" height="340">
+  <defs>
+    <pattern id="dots2" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#d6d3cb"/>
+    </pattern>
+    <pattern id="h-yel" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#d97706" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="h-blu" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#2563eb" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="h-pur" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#7c3aed" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="h-grn" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#059669" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <pattern id="h-org" width="8" height="8" patternTransform="rotate(-45 0 0)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="8" stroke="#ea580c" stroke-opacity="0.18" stroke-width="2"/>
+    </pattern>
+    <marker id="ag" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 2 10" fill="none" stroke="#047857" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .title { font: 700 22px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .box-h { font: 700 16px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #1e1e1e; }
+      .mono { font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #1e1e1e; }
+      .mono-m { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #4b5563; }
+      .seal { font: 700 22px "Comic Sans MS", "Chalkboard SE", cursive, sans-serif; fill: #047857; }
+    </style>
+  </defs>
+
+  <rect x="4" y="4" width="1172" height="332" rx="18" fill="#fdfcf8" stroke="#1e1e1e" stroke-width="2.5"/>
+  <rect x="12" y="12" width="1156" height="316" rx="14" fill="url(#dots2)"/>
+
+  <rect x="28" y="20" width="540" height="36" rx="10" fill="#ede9fe" stroke="#1e1e1e" stroke-width="2"/>
+  <text x="44" y="45" class="title">Machine-Checked AnTT Proof Chain (57/57 Admitted)</text>
+  <rect x="936" y="22" width="216" height="32" rx="9" fill="#d1fae5" stroke="#047857" stroke-width="2"/>
+  <text x="1044" y="43" text-anchor="middle" class="mono" style="fill:#047857;">0 holes · 0 axioms · --no-cache</text>
+
+  <!-- Accesses.antt -->
+  <rect x="32" y="80" width="224" height="106" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="28" y="76" width="224" height="106" rx="13" fill="#fef3c7" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="28" y="76" width="224" height="106" rx="13" fill="url(#h-yel)"/>
+  <rect x="166" y="64" width="76" height="22" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="204" y="79" text-anchor="middle" class="mono" style="fill:#047857;">✓ 19/19</text>
+  <text x="140" y="106" text-anchor="middle" class="box-h">Accesses.antt</text>
+  <text x="140" y="126" text-anchor="middle" class="mono">latest_preceding_some_spec</text>
+  <text x="140" y="144" text-anchor="middle" class="mono">latest_preceding_val_step</text>
+  <text x="140" y="164" text-anchor="middle" class="mono-m">soundness, maximality &amp; step law</text>
+
+  <!-- BinarySearch.antt -->
+  <rect x="32" y="212" width="224" height="102" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="28" y="208" width="224" height="102" rx="13" fill="#dbeafe" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="28" y="208" width="224" height="102" rx="13" fill="url(#h-blu)"/>
+  <rect x="174" y="196" width="68" height="22" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="208" y="211" text-anchor="middle" class="mono" style="fill:#047857;">✓ 8/8</text>
+  <text x="140" y="238" text-anchor="middle" class="box-h">BinarySearch.antt</text>
+  <text x="140" y="258" text-anchor="middle" class="mono">bsearch_eq_latest_preceding</text>
+  <text x="140" y="276" text-anchor="middle" class="mono-m">PartitionSpec loop invariant</text>
+  <text x="140" y="294" text-anchor="middle" class="mono-m">O(log n) == linear spec</text>
+
+  <path d="M 140 184 L 140 204" fill="none" stroke="#047857" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#ag)"/>
+  <path d="M 254 128 C 282 128, 280 184, 300 184" fill="none" stroke="#047857" stroke-width="2.4" marker-end="url(#ag)"/>
+
+  <!-- Plan.antt -->
+  <rect x="308" y="132" width="194" height="122" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="304" y="128" width="194" height="122" rx="13" fill="#ede9fe" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="304" y="128" width="194" height="122" rx="13" fill="url(#h-pur)"/>
+  <rect x="412" y="116" width="76" height="22" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="450" y="131" text-anchor="middle" class="mono" style="fill:#047857;">✓ 10/10</text>
+  <text x="401" y="158" text-anchor="middle" class="box-h">Plan.antt</text>
+  <text x="401" y="180" text-anchor="middle" class="mono">reconstruct_zero</text>
+  <text x="401" y="198" text-anchor="middle" class="mono">reconstruct_step</text>
+  <text x="401" y="218" text-anchor="middle" class="mono-m">reconstruct(suc t) ==</text>
+  <text x="401" y="234" text-anchor="middle" class="mono-m">apply_writes(bal[t])</text>
+
+  <path d="M 500 189 L 532 189" fill="none" stroke="#047857" stroke-width="2.5" marker-end="url(#ag)"/>
+
+  <!-- Together.antt -->
+  <rect x="540" y="122" width="206" height="140" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="536" y="118" width="206" height="140" rx="13" fill="#d1fae5" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="536" y="118" width="206" height="140" rx="13" fill="url(#h-grn)"/>
+  <rect x="656" y="106" width="76" height="22" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="694" y="121" text-anchor="middle" class="mono" style="fill:#047857;">✓ 10/10</text>
+  <text x="639" y="148" text-anchor="middle" class="box-h">Together.antt</text>
+  <text x="639" y="170" text-anchor="middle" class="mono">par_prestate_eq_seq_state</text>
+  <text x="639" y="188" text-anchor="middle" class="mono">par_outcome_eq_seq_outcome</text>
+  <text x="639" y="206" text-anchor="middle" class="mono">par_final_state_eq_seq</text>
+  <text x="639" y="226" text-anchor="middle" class="mono-m">Induction on t ≤ n for</text>
+  <text x="639" y="242" text-anchor="middle" class="mono-m">ANY deterministic ExecFn</text>
+
+  <path d="M 744 189 L 774 189" fill="none" stroke="#047857" stroke-width="2.5" marker-end="url(#ag)"/>
+
+  <!-- Lifecycle.antt -->
+  <rect x="782" y="122" width="204" height="140" rx="13" fill="#1e1e1e" fill-opacity="0.12"/>
+  <rect x="778" y="118" width="204" height="140" rx="13" fill="#ffedd5" stroke="#1e1e1e" stroke-width="2.2"/>
+  <rect x="778" y="118" width="204" height="140" rx="13" fill="url(#h-org)"/>
+  <rect x="896" y="106" width="76" height="22" rx="6" fill="#d1fae5" stroke="#047857" stroke-width="1.8"/>
+  <text x="934" y="121" text-anchor="middle" class="mono" style="fill:#047857;">✓ 10/10</text>
+  <text x="880" y="148" text-anchor="middle" class="box-h">Lifecycle.antt</text>
+  <text x="880" y="170" text-anchor="middle" class="mono">lifecycle_tx_outcome_eq</text>
+  <text x="880" y="188" text-anchor="middle" class="mono">lifecycle_final_state_eq</text>
+  <text x="880" y="210" text-anchor="middle" class="mono-m">Index 0: EIP-4788 / 2935</text>
+  <text x="880" y="226" text-anchor="middle" class="mono-m">1..n: Parallel Txs</text>
+  <text x="880" y="242" text-anchor="middle" class="mono-m">n+1: EIP-4895 Withdrawals</text>
+
+  <path d="M 984 189 L 1012 189" fill="none" stroke="#047857" stroke-width="2.6" marker-end="url(#ag)"/>
+
+  <!-- QED Box -->
+  <rect x="1020" y="138" width="136" height="110" rx="15" fill="#1e1e1e" fill-opacity="0.14"/>
+  <rect x="1016" y="134" width="136" height="110" rx="15" fill="#d1fae5" stroke="#047857" stroke-width="3"/>
+  <text x="1084" y="172" text-anchor="middle" class="seal">★ Q.E.D.</text>
+  <text x="1084" y="196" text-anchor="middle" class="mono" style="fill:#047857;">57 / 57 admitted</text>
+  <text x="1084" y="216" text-anchor="middle" class="mono-m">checked in ~0.50s</text>
+  <text x="1084" y="232" text-anchor="middle" class="mono-m">Par ≡ Seq</text>
+</svg>
