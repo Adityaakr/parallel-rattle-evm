@@ -97,7 +97,16 @@ The demo executes:
 2. **Contested 8-transaction DeFi/Token block**: real stack-based EVM bytecode with RAW/WAR/WAW storage dependencies and a mid-block `REVERT`, confirming byte-for-byte identical receipts and state roots between sequential and 4-thread parallel execution — plus rejection of a forged BAL.
 3. **Multi-thread parallel benchmark**: 200 compute-heavy EVM transactions sharing 16 contested storage slots across 1, 2, 4, and 8 OS threads (~7x speedup on 8 cores with identical state roots).
 
-### 2. Re-Verify the Machine-Checked AnTT Proofs
+### 2. Launch the Interactive Web Frontend
+
+Starts a zero-dependency local web workbench with a Parallel Block Lab, adversarial BAL attack tester, `accesses.rs` lookup inspector, live multi-thread benchmark, and one-click AnTT proof checker:
+
+```bash
+cargo run --release --bin web -- --port 8792 --antt-dir /path/to/rattle/antt
+# Open http://127.0.0.1:8792/
+```
+
+### 3. Re-Verify the Machine-Checked AnTT Proofs
 
 Clone [`anthropics/rattle`](https://github.com/anthropics/rattle), build `antt` (`cargo build -p antt` inside `rattle/antt`), and run:
 

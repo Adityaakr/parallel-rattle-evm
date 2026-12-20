@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>parallel-rattle-evm — EIP-7928 Parallel Execution & AnTT Proof Lab</title>
+<style>
+  :root {
+    --bg: #0a0d14;
+    --panel: #111622;
+    --panel-2: #171e2e;
+    --border: #242f47;
+    --text: #e6edf7;
+    --muted: #8b9bb8;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --green: #10b981;
+    --green-bg: rgba(16, 185, 129, 0.12);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --red: #f43f5e;
+    --red-bg: rgba(244, 63, 94, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.5;
+  }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #101726 0%, #0a0d14 100%);
+    padding: 18px 28px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid; place-items: center; font-weight: 800; color: #08101c; font-family: var(--mono);
+  }
+  h1 { margin: 0; font-size: 18px; letter-spacing: -0.02em; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    font-size: 12px; font-family: var(--mono); padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+  }
+  .pill.live { color: var(--green); border-color: rgba(16,185,129,0.4); background: var(--green-bg); }
+
+  nav {
+    display: flex; gap: 6px; padding: 12px 28px 0; border-bottom: 1px solid var(--border);
+    background: #0d121d; overflow-x: auto;
+  }
+  .tab {
+    background: transparent; color: var(--muted); border: none; border-bottom: 2px solid transparent;
+    padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+  main { max-width: 1240px; margin: 0 auto; padding: 22px 28px 60px; }
+  .section { display: none; }
+  .section.active { display: block; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 20px; margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 15px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; }
+  .card h3 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+
+  .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; align-items: end; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+  select, input[type="range"] {
+    width: 100%; background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-size: 13px;
+  }
+  input[type="range"] { padding: 4px 0; border: none; background: transparent; accent-color: var(--accent); }
+
+  .btn {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    color: #06101d; border: none; border-radius: 8px; padding: 10px 16px;
+    font-weight: 700; font-size: 13px; cursor: pointer; transition: opacity 0.15s;
+  }
+  .btn:hover { opacity: 0.92; }
+  .btn:disabled { opacity: 0.5; cursor: wait; }
+  .btn.secondary {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  }
+
+  .verdict {
+    border-radius: 12px; padding: 16px 20px; margin-bottom: 18px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px;
+    border: 1px solid var(--border);
+  }
+  .verdict.ok { background: var(--green-bg); border-color: rgba(16,185,129,0.45); }
+  .verdict.err { background: var(--red-bg); border-color: rgba(244,63,94,0.45); }
+  .verdict-title { font-weight: 800; font-size: 15px; }
+  .verdict.ok .verdict-title { color: var(--green); }
+  .verdict.err .verdict-title { color: var(--red); }
+
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .metric { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+  .metric .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric .v { font-size: 17px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+  tr:last-child td { border-bottom: none; }
+
+  .badge {
+    display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 6px;
+  }
+  .badge.ok { background: var(--green-bg); color: var(--green); }
+  .badge.revert { background: var(--amber-bg); color: var(--amber); }
+  .badge.err { background: var(--red-bg); color: var(--red); }
+
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+
+  .slot-timeline { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .chip {
+    font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .chip.selected {
+    background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: var(--text); font-weight: 700;
+  }
+  .chip.future { opacity: 0.45; }
+
+  .bar-row { display: grid; grid-template-columns: 150px 1fr 165px; gap: 12px; align-items: center; margin-bottom: 10px; font-size: 13px; }
+  .bar-track { height: 22px; background: var(--panel-2); border-radius: 6px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; border-radius: 5px; transition: width 0.35s ease; }
+  .bar-fill.seq { background: #64748b; }
+  .bar-fill.par { background: linear-gradient(90deg, var(--accent), var(--green)); }
+
+  pre {
+    margin: 0; background: #070a10; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    color: #d6e2f5; max-height: 540px;
+  }
+
+  .file-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .file-btn {
+    background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 11px; font-family: var(--mono); font-size: 12px; cursor: pointer;
+  }
+  .file-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(56,189,248,0.1); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 18px; }
+  @media (max-width: 680px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 110px 1fr 120px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">||</div>
+    <div>
+      <h1>parallel-rattle-evm</h1>
+      <div class="subtitle">EIP-7928 Parallel Ethereum Execution Engine &amp; Machine-Checked AnTT Proofs</div>
+    </div>
+  </div>
+  <div class="pills">
+    <span class="pill live">● Live Rust Backend</span>
+    <span class="pill">accesses.rs · plan.rs · together.rs</span>
+    <span class="pill">47/47 AnTT Declarations Admitted</span>
+  </div>
+</header>
+
+<nav>
+  <button class="tab active" data-tab="lab">1. Parallel Block Lab</button>
+  <button class="tab" data-tab="bench">2. Multi-Thread Benchmark</button>
+  <button class="tab" data-tab="proofs">3. Live AnTT Proof Checker</button>
+  <button class="tab" data-tab="source">4. Proof &amp; Contract Explorer</button>
+</nav>
+
+<main>
+  <!-- TAB 1: PARALLEL BLOCK LAB -->
+  <section id="tab-lab" class="section active">
+    <div class="card">
+      <h2>Configure Block Execution &amp; Adversarial BAL Testing</h2>
+      <div class="controls">
+        <div>
+          <label for="scenario">Block Scenario</label>
+          <select id="scenario">
+            <option value="defi">Contested 8-tx DeFi Token Ledger (RAW/WAR/WAW + REVERT)</option>
+            <option value="deploy">Contract CREATE + Dependent Storage Calls (5 txs)</option>
+          </select>
+        </div>
+        <div>
+          <label for="attack">Adversarial BAL Attack Test</label>
+          <select id="attack">
+            <option value="none">None — Valid Canonical EIP-7928 BAL</option>
+            <option value="forged_storage">Attack: Forge +1 on Storage Post-Value</option>
+            <option value="phantom_write">Attack: Inject Phantom Storage Write</option>
+            <option value="unsorted_accounts">Attack: Unsort BAL Accounts</option>
+            <option value="drop_account">Attack: Drop Account (Undeclared Read)</option>
+          </select>
+        </div>
+        <div>
+          <label for="threads">Worker Threads: <span id="threads-val" class="mono">4</span></label>
+          <input id="threads" type="range" min="1" max="8" value="4" />
+        </div>
+        <div>
+          <button id="run-block-btn" class="btn" style="width:100%">Execute Sequential vs Parallel</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="verdict-box" class="verdict ok">
+      <div>
+        <div class="verdict-title" id="verdict-title">Running initial block...</div>
+        <div class="muted" id="verdict-sub" style="font-size:13px; margin-top:4px;"></div>
+      </div>
+      <div class="mono" style="font-size:12.5px; text-align:right;">
+        <div>Sequential Root: <strong id="seq-root">-</strong></div>
+        <div>Parallel Root:   <strong id="par-root">-</strong></div>
+      </div>
+    </div>
+
+    <div class="metrics" id="bal-metrics"></div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>Transaction Receipts</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>Tx</th><th>Status</th><th>Gas</th><th>Action</th></tr>
+            </thead>
+            <tbody id="receipts-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>EIP-7928 BAL &amp; <code>accesses.rs</code> Lookup Inspector</span>
+        </h2>
+        <div style="margin-bottom:14px;">
+          <label for="query-tx">
+            Reconstruct pre-state before <strong class="mono">tx_index = <span id="query-tx-val">5</span></strong>
+            <span class="muted">(highlighted chip = <code>latest_preceding(changes, t)</code>)</span>
+          </label>
+          <input id="query-tx" type="range" min="1" max="9" value="5" />
+        </div>
+        <div id="bal-inspector"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: BENCHMARK -->
+  <section id="tab-bench" class="section">
+    <div class="card">
+      <h2>Real OS-Thread Parallel Throughput Benchmark</h2>
+      <p class="muted" style="margin-top:0; font-size:13.5px;">
+        Runs compute-heavy EVM transactions sharing contested storage slots sequentially vs in parallel across 1, 2, 4, and 8 OS threads, verifying identical state roots on every run.
+      </p>
+      <div class="controls">
+        <div>
+          <label for="bench-txs">Transactions: <span id="bench-txs-val" class="mono">200</span></label>
+          <input id="bench-txs" type="range" min="40" max="360" step="20" value="200" />
+        </div>
+        <div>
+          <label for="bench-slots">Contested Storage Slots: <span id="bench-slots-val" class="mono">16</span></label>
+          <input id="bench-slots" type="range" min="4" max="32" step="4" value="16" />
+        </div>
+        <div>
+          <label for="bench-rounds">EVM Loop Rounds / Tx: <span id="bench-rounds-val" class="mono">2000</span></label>
+          <input id="bench-rounds" type="range" min="500" max="3500" step="500" value="2000" />
+        </div>
+        <div>
+          <button id="run-bench-btn" class="btn" style="width:100%">Run Live Benchmark</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="bench-results">
+      <h2>Speedup Comparison</h2>
+      <div id="bench-bars" class="muted">Click "Run Live Benchmark" to measure real multi-core scaling on your machine.</div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LIVE ANTT PROOF CHECKER -->
+  <section id="tab-proofs" class="section">
+    <div class="card">
+      <h2>
+        <span>Machine-Checked Formal Verification (AnTT Kernel)</span>
+        <button id="verify-proofs-btn" class="btn">Run <code>antt check --no-cache</code> Live</button>
+      </h2>
+      <p class="muted" style="margin-top:0; font-size:13.5px;">
+        Invokes the real <strong>AnTT</strong> proof assistant from <code>anthropics/rattle</code> with <code>--no-cache</code> (zero cache trust, zero holes, zero axioms) directly on your machine.
+      </p>
+      <table>
+        <thead>
+          <tr><th>Module</th><th>Key Machine-Checked Theorems</th><th>Role</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">Accesses.antt</td>
+            <td class="mono">latest_preceding_some_spec, latest_preceding_val_step</td>
+            <td>Soundness, maximality &amp; step-update of ordered access list lookup</td>
+          </tr>
+          <tr>
+            <td class="mono">BinarySearch.antt</td>
+            <td class="mono">bsearch_eq_latest_preceding</td>
+            <td>O(log n) binary search matches <code>latest_preceding</code> on all sorted lists</td>
+          </tr>
+          <tr>
+            <td class="mono">Plan.antt</td>
+            <td class="mono">reconstruct_zero, reconstruct_step</td>
+            <td>Pre-state reconstruction advances by exact BAL write application</td>
+          </tr>
+          <tr>
+            <td class="mono">Together.antt</td>
+            <td class="mono">par_outcome_eq_seq_outcome, par_final_state_eq_seq_final_state</td>
+            <td>Validated parallel execution preserves sequential semantics for any EVM</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>Live Kernel Output <span id="proof-status" class="pill">Ready</span></h2>
+      <pre id="proof-output">Click "Run antt check --no-cache Live" above to invoke the AnTT kernel...</pre>
+    </div>
+  </section>
+
+  <!-- TAB 4: SOURCE EXPLORER -->
+  <section id="tab-source" class="section">
+    <div class="card">
+      <h2>Browse Machine-Checked Proofs, Rattle Contracts &amp; Rust Modules</h2>
+      <div class="file-tabs" id="file-tabs">
+        <button class="file-btn active" data-file="Together.antt">Together.antt</button>
+        <button class="file-btn" data-file="Plan.antt">Plan.antt</button>
+        <button class="file-btn" data-file="Accesses.antt">Accesses.antt</button>
+        <button class="file-btn" data-file="BinarySearch.antt">BinarySearch.antt</button>
+        <button class="file-btn" data-file="accesses.rt">accesses.rt</button>
+        <button class="file-btn" data-file="plan.rt">plan.rt</button>
+        <button class="file-btn" data-file="together.rt">together.rt</button>
+        <button class="file-btn" data-file="accesses.rs">accesses.rs</button>
+        <button class="file-btn" data-file="plan.rs">plan.rs</button>
+        <button class="file-btn" data-file="together.rs">together.rs</button>
+      </div>
+      <div id="source-path" class="muted mono" style="font-size:12px; margin-bottom:8px;"></div>
+      <pre id="source-code">Loading...</pre>
+    </div>
+  </section>
+</main>
+
+<script>
+  // Tab switching
+  document.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    });
+  });
+
+  // Range readout bindings
+  const bindRange = (id, labelId, cb) => {
+    const el = document.getElementById(id);
+    const out = document.getElementById(labelId);
+    el.addEventListener('input', () => { out.textContent = el.value; if (cb) cb(); });
+  };
+  bindRange('threads', 'threads-val');
+  bindRange('query-tx', 'query-tx-val', () => runBlock());
+  bindRange('bench-txs', 'bench-txs-val');
+  bindRange('bench-slots', 'bench-slots-val');
+  bindRange('bench-rounds', 'bench-rounds-val');
+
+  async function runBlock() {
+    const btn = document.getElementById('run-block-btn');
+    btn.disabled = true;
+    try {
+      const scenario = document.getElementById('scenario').value;
+      const attack = document.getElementById('attack').value;
+      const threads = Number(document.getElementById('threads').value);
+      const queryInput = document.getElementById('query-tx');
+      const maxTx = scenario === 'deploy' ? 6 : 9;
+      queryInput.max = String(maxTx);
+      if (Number(queryInput.value) > maxTx) {
+        queryInput.value = String(maxTx);
+        document.getElementById('query-tx-val').textContent = String(maxTx);
+      }
+      const query_tx = Number(queryInput.value);
+
+      const res = await fetch('/api/run-block', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scenario, attack, threads, query_tx })
+      });
+      const data = await res.json();
+
+      const vBox = document.getElementById('verdict-box');
+      const vTitle = document.getElementById('verdict-title');
+      const vSub = document.getElementById('verdict-sub');
+      document.getElementById('seq-root').textContent = data.seq_root;
+      document.getElementById('par-root').textContent = data.par_root || 'REJECTED';
+
+      if (data.par_ok && data.exact_match) {
+        vBox.className = 'verdict ok';
+        vTitle.textContent = '✓ VALIDATED PARALLEL EXECUTION == SEQUENTIAL EXECUTION';
+        vSub.textContent = `${data.attack_description} · Executed across ${data.threads} thread(s) · All receipts and final post-block state roots match byte-for-byte.`;
+      } else {
+        vBox.className = 'verdict err';
+        vTitle.textContent = '✕ ADVERSARIAL BAL REJECTED BY PARALLEL VALIDATOR';
+        vSub.textContent = `${data.attack_description} → ${data.par_error}`;
+      }
+
+      document.getElementById('bal-metrics').innerHTML = `
+        <div class="metric"><div class="k">BAL Accounts</div><div class="v">${data.stats.accounts}</div></div>
+        <div class="metric"><div class="k">Modified Slots</div><div class="v">${data.stats.modified_slots}</div></div>
+        <div class="metric"><div class="k">Storage Writes</div><div class="v">${data.stats.storage_writes}</div></div>
+        <div class="metric"><div class="k">Max Writes / Slot</div><div class="v">${data.stats.max_writes_per_slot}</div></div>
+        <div class="metric"><div class="k">Balance Writes</div><div class="v">${data.stats.balance_writes}</div></div>
+        <div class="metric"><div class="k">Nonce Writes</div><div class="v">${data.stats.nonce_writes}</div></div>
+      `;
+
+      document.getElementById('receipts-body').innerHTML = data.receipts.map(r => `
+        <tr>
+          <td class="mono">#${r.tx_index}</td>
+          <td><span class="badge ${r.success ? 'ok' : 'revert'}">${r.success ? 'OK' : 'REVERT'}</span></td>
+          <td class="mono">${r.gas_used.toLocaleString()}</td>
+          <td>
+            <div>${r.description}</div>
+            ${r.revert_reason ? `<div class="muted mono" style="font-size:11px; color:var(--amber)">reason: ${r.revert_reason}</div>` : ''}
+            ${r.return_val ? `<div class="muted mono" style="font-size:11px">return: ${r.return_val}</div>` : ''}
+          </td>
+        </tr>
+      `).join('');
+
+      const storageAccounts = data.bal.filter(a => a.storage_changes.length > 0);
+      document.getElementById('bal-inspector').innerHTML = storageAccounts.map(acct => `
+        <div style="margin-bottom:14px;">
+          <div style="font-weight:700; font-size:13px; margin-bottom:8px;">${acct.label}</div>
+          ${acct.storage_changes.map(sc => `
+            <div style="padding:8px 10px; background:var(--panel-2); border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
+              <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:6px;">
+                <span class="mono"><strong>Slot ${sc.slot}</strong> <span class="muted">(S₀ = ${sc.initial})</span></span>
+                <span class="mono" style="color:var(--accent)">Pre-state @ tx #${data.query_tx} = <strong>${sc.prestate_at_query}</strong></span>
+              </div>
+              <div class="slot-timeline">
+                <span class="chip ${sc.preceding_tx === null ? 'selected' : ''}">S₀: ${sc.initial}</span>
+                ${sc.changes.map(c => {
+                  const cls = c.index === sc.preceding_tx ? 'selected' : (c.index >= data.query_tx ? 'future' : '');
+                  return `<span class="chip ${cls}">tx#${c.index} → ${c.value}</span>`;
+                }).join('')}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `).join('');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  document.getElementById('run-block-btn').addEventListener('click', runBlock);
+  document.getElementById('scenario').addEventListener('change', runBlock);
+  document.getElementById('attack').addEventListener('change', runBlock);
+
+  // Benchmark
+  async function runBenchmark() {
+    const btn = document.getElementById('run-bench-btn');
+    btn.disabled = true;
+    document.getElementById('bench-bars').textContent = 'Running real sequential & multi-thread EVM executions...';
+    try {
+      const tx_count = Number(document.getElementById('bench-txs').value);
+      const slots = Number(document.getElementById('bench-slots').value);
+      const rounds = Number(document.getElementById('bench-rounds').value);
+      const res = await fetch('/api/benchmark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx_count, slots, rounds })
+      });
+      const data = await res.json();
+      const maxMs = Math.max(data.seq_ms, ...data.runs.map(r => r.ms));
+      const rows = [
+        `<div class="bar-row">
+          <div class="mono">Sequential (1t)</div>
+          <div class="bar-track"><div class="bar-fill seq" style="width:${(data.seq_ms / maxMs * 100).toFixed(1)}%"></div></div>
+          <div class="mono">${data.seq_ms.toFixed(2)} ms · 1.00x</div>
+        </div>`,
+        ...data.runs.map(r => `
+          <div class="bar-row">
+            <div class="mono">Parallel (${r.threads}t)</div>
+            <div class="bar-track"><div class="bar-fill par" style="width:${(r.ms / maxMs * 100).toFixed(1)}%"></div></div>
+            <div class="mono">${r.ms.toFixed(2)} ms · <strong>${r.speedup.toFixed(2)}x</strong> ${r.match ? '<span style="color:var(--green)">✓</span>' : '<span style="color:var(--red)">✕</span>'}</div>
+          </div>
+        `)
+      ];
+      document.getElementById('bench-bars').innerHTML = `
+        <div class="muted mono" style="font-size:12px; margin-bottom:12px;">
+          ${data.tx_count} txs · ${data.slots} contested slots · ${data.rounds} loop rounds/tx · verified state root ${data.seq_root}
+        </div>
+        ${rows.join('')}
+      `;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  document.getElementById('run-bench-btn').addEventListener('click', runBenchmark);
+
+  // Live AnTT Proof Verification
+  async function verifyProofs() {
+    const btn = document.getElementById('verify-proofs-btn');
+    const status = document.getElementById('proof-status');
+    const out = document.getElementById('proof-output');
+    btn.disabled = true;
+    status.className = 'pill';
+    status.textContent = 'Checking with AnTT kernel...';
+    out.textContent = 'Running ./scripts/verify-proofs.sh (--no-cache)...';
+    try {
+      const res = await fetch('/api/verify-proofs', { method: 'POST' });
+      const data = await res.json();
+      out.textContent = data.output;
+      if (data.ok) {
+        status.className = 'pill live';
+        status.textContent = `✓ VERIFIED (${data.elapsed_ms.toFixed(0)} ms)`;
+      } else {
+        status.className = 'pill';
+        status.style.color = 'var(--red)';
+        status.textContent = `✕ FAILED (exit ${data.exit_code})`;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  document.getElementById('verify-proofs-btn').addEventListener('click', verifyProofs);
+
+  // Source Explorer
+  async function loadSource(file) {
+    document.querySelectorAll('.file-btn').forEach(b => b.classList.toggle('active', b.dataset.file === file));
+    document.getElementById('source-code').textContent = 'Loading ' + file + '...';
+    const res = await fetch('/api/source?file=' + encodeURIComponent(file));
+    const data = await res.json();
+    document.getElementById('source-path').textContent = data.path || file;
+    document.getElementById('source-code').textContent = data.content || data.error;
+  }
+  document.querySelectorAll('.file-btn').forEach(b => b.addEventListener('click', () => loadSource(b.dataset.file)));
+
+  // Initial load
+  runBlock();
+  loadSource('Together.antt');
+</script>
+</body>
+</html>
