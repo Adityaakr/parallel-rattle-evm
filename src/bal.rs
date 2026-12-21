@@ -30,7 +30,8 @@ pub struct AccountChanges {
     pub address: Address,
     /// Storage slots modified during the block, strictly sorted by `slot`.
     pub storage_changes: Vec<SlotChanges>,
-    /// Storage slots read without being modified in this block, strictly sorted by `slot`.
+    /// Storage slots read without being modified in this block, strictly sorted by `slot`
+    /// and strictly disjoint from `storage_changes`.
     pub storage_reads: Vec<SlotKey>,
     /// Post-tx balances, strictly sorted by `block_access_index`.
     pub balance_changes: Vec<IndexedChange<Word>>,
@@ -60,7 +61,7 @@ pub struct BlockAccessList {
     pub accounts: Vec<AccountChanges>,
 }
 
-/// Errors encountered when checking EIP-7928 canonical BAL invariants.
+/// Errors encountered when checking EIP-7928 canonical BAL structural & ordering invariants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BalInvariantError {
     AccountsNotStrictlySorted {
@@ -72,10 +73,18 @@ pub enum BalInvariantError {
         prev: SlotKey,
         curr: SlotKey,
     },
+    EmptySlotChanges {
+        address: Address,
+        slot: SlotKey,
+    },
     StorageReadsNotStrictlySorted {
         address: Address,
         prev: SlotKey,
         curr: SlotKey,
+    },
+    SlotInBothChangesAndReads {
+        address: Address,
+        slot: SlotKey,
     },
     ChangesNotStrictlySorted {
         address: Address,
@@ -87,6 +96,7 @@ pub enum BalInvariantError {
         address: Address,
         field: &'static str,
         index: BlockAccessIndex,
+        min_index: BlockAccessIndex,
         max_index: BlockAccessIndex,
     },
 }
@@ -95,14 +105,16 @@ fn check_strictly_sorted_changes<V>(
     address: Address,
     field: &'static str,
     changes: &[IndexedChange<V>],
+    min_index: BlockAccessIndex,
     max_index: BlockAccessIndex,
 ) -> Result<(), BalInvariantError> {
     for (i, c) in changes.iter().enumerate() {
-        if c.index > max_index {
+        if c.index < min_index || c.index > max_index {
             return Err(BalInvariantError::IndexOutOfRange {
                 address,
                 field,
                 index: c.index,
+                min_index,
                 max_index,
             });
         }
@@ -130,10 +142,13 @@ impl BlockAccessList {
             .map(|idx| &self.accounts[idx])
     }
 
-    /// Validate all EIP-7928 canonical ordering and index-bound invariants.
-    ///
-    /// `max_index` is typically `tx_count + 1` (`0` = pre-exec, `1..=n` = txs, `n+1` = post-exec).
-    pub fn validate_ordering(&self, max_index: BlockAccessIndex) -> Result<(), BalInvariantError> {
+    /// Validate all EIP-7928 canonical ordering, disjointness, non-emptiness, and
+    /// index-bound invariants for indices in `[min_index..=max_index]`.
+    pub fn validate_ordering_range(
+        &self,
+        min_index: BlockAccessIndex,
+        max_index: BlockAccessIndex,
+    ) -> Result<(), BalInvariantError> {
         for (i, acct) in self.accounts.iter().enumerate() {
             if i > 0 && self.accounts[i - 1].address >= acct.address {
                 return Err(BalInvariantError::AccountsNotStrictlySorted {
@@ -150,7 +165,19 @@ impl BlockAccessList {
                         curr: sc.slot,
                     });
                 }
-                check_strictly_sorted_changes(acct.address, "storage", &sc.changes, max_index)?;
+                if sc.changes.is_empty() {
+                    return Err(BalInvariantError::EmptySlotChanges {
+                        address: acct.address,
+                        slot: sc.slot,
+                    });
+                }
+                check_strictly_sorted_changes(
+                    acct.address,
+                    "storage",
+                    &sc.changes,
+                    min_index,
+                    max_index,
+                )?;
             }
 
             for (j, &slot) in acct.storage_reads.iter().enumerate() {
@@ -161,18 +188,42 @@ impl BlockAccessList {
                         curr: slot,
                     });
                 }
+                if acct.find_slot_changes(slot).is_some() {
+                    return Err(BalInvariantError::SlotInBothChangesAndReads {
+                        address: acct.address,
+                        slot,
+                    });
+                }
             }
 
             check_strictly_sorted_changes(
                 acct.address,
                 "balance",
                 &acct.balance_changes,
+                min_index,
                 max_index,
             )?;
-            check_strictly_sorted_changes(acct.address, "nonce", &acct.nonce_changes, max_index)?;
-            check_strictly_sorted_changes(acct.address, "code", &acct.code_changes, max_index)?;
+            check_strictly_sorted_changes(
+                acct.address,
+                "nonce",
+                &acct.nonce_changes,
+                min_index,
+                max_index,
+            )?;
+            check_strictly_sorted_changes(
+                acct.address,
+                "code",
+                &acct.code_changes,
+                min_index,
+                max_index,
+            )?;
         }
         Ok(())
+    }
+
+    /// Convenience wrapper allowing indices `0..=max_index`.
+    pub fn validate_ordering(&self, max_index: BlockAccessIndex) -> Result<(), BalInvariantError> {
+        self.validate_ordering_range(0, max_index)
     }
 
     /// Build a canonical EIP-7928 `BlockAccessList` from an ordered sequence of

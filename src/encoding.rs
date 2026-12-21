@@ -1,24 +1,31 @@
-//! EIP-7928 canonical RLP & SSZ encoding and `block_access_list_hash` verification.
+//! Strict canonical EIP-7928 RLP & SSZ encoding and `block_access_list_hash` verification.
 //!
 //! Per EIP-7928:
 //! - Execution-layer block headers commit to `block_access_list_hash = keccak256(rlp.encode(bal))`.
-//! - An empty BAL encodes as `0xc0` and hashes to
+//! - `Address` is `bytes20`, `StorageKey`/`StorageValue`/`Balance` are `uint256` (canonical
+//!   minimal big-endian in RLP; 32-byte little-endian in SSZ), `Nonce` is `uint64`,
+//!   `BlockAccessIndex` is `uint64`, `Bytecode` is `bytes`.
+//! - The RLP decoder strictly rejects non-canonical encodings (overlong single bytes
+//!   `0x81 <0x80`, overlong length prefixes `< 56`, leading zeros in lengths/integers,
+//!   and trailing garbage).
+//! - An empty BAL encodes as `[0xc0]` and hashes to
 //!   `0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347`.
-//! - Consensus/Engine API layers can serialize the same structure in canonical SSZ
-//!   and commit via SHA-256 `hash_tree_root`.
 
 use crate::bal::{AccountChanges, BlockAccessList, IndexedChange, SlotChanges};
 use crate::crypto::{keccak256, sha256_pair, Hash256};
 use crate::types::{Address, BlockAccessIndex, SlotKey, Word};
+use crate::u256::U256;
 
 // ============================================================================
-// Canonical RLP Encoder / Decoder
+// Strict Canonical RLP Encoder / Decoder
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RlpError {
     UnexpectedEof,
     TrailingBytes,
+    NonCanonicalSingleByte,
+    NonCanonicalLength,
     NonCanonicalInteger,
     ExpectedBytes,
     ExpectedList,
@@ -56,19 +63,29 @@ pub fn rlp_encode_u64(v: u64, out: &mut Vec<u8>) {
     }
 }
 
-pub fn rlp_encode_word(v: Word, out: &mut Vec<u8>) {
-    if v == 0 {
+pub fn rlp_encode_u256(v: U256, out: &mut Vec<u8>) {
+    let min = v.to_be_minimal();
+    if min.is_empty() {
         out.push(0x80);
     } else {
-        let be = v.to_be_bytes();
-        let first_nz = be.iter().position(|&b| b != 0).unwrap();
-        rlp_encode_bytes(&be[first_nz..], out);
+        rlp_encode_bytes(&min, out);
     }
 }
 
 pub fn rlp_encode_list(payload: &[u8], out: &mut Vec<u8>) {
     rlp_encode_length(payload.len(), 0xc0, out);
     out.extend_from_slice(payload);
+}
+
+fn read_be_usize(bytes: &[u8]) -> Result<usize, RlpError> {
+    if bytes.is_empty() || bytes[0] == 0 || bytes.len() > std::mem::size_of::<usize>() {
+        return Err(RlpError::NonCanonicalLength);
+    }
+    let mut v: usize = 0;
+    for &b in bytes {
+        v = (v << 8) | (b as usize);
+    }
+    Ok(v)
 }
 
 fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
@@ -80,6 +97,10 @@ fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
             if 1 + len > input.len() {
                 return Err(RlpError::UnexpectedEof);
             }
+            // Canonical RLP: a single byte < 0x80 must NOT be prefixed with 0x81.
+            if len == 1 && input[1] < 0x80 {
+                return Err(RlpError::NonCanonicalSingleByte);
+            }
             Ok((false, 1, len))
         }
         0xb8..=0xbf => {
@@ -88,6 +109,9 @@ fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
                 return Err(RlpError::UnexpectedEof);
             }
             let len = read_be_usize(&input[1..1 + ll])?;
+            if len < 56 {
+                return Err(RlpError::NonCanonicalLength);
+            }
             if 1 + ll + len > input.len() {
                 return Err(RlpError::UnexpectedEof);
             }
@@ -106,26 +130,15 @@ fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
                 return Err(RlpError::UnexpectedEof);
             }
             let len = read_be_usize(&input[1..1 + ll])?;
+            if len < 56 {
+                return Err(RlpError::NonCanonicalLength);
+            }
             if 1 + ll + len > input.len() {
                 return Err(RlpError::UnexpectedEof);
             }
             Ok((true, 1 + ll, len))
         }
     }
-}
-
-fn read_be_usize(bytes: &[u8]) -> Result<usize, RlpError> {
-    if bytes.is_empty() || bytes[0] == 0 {
-        return Err(RlpError::NonCanonicalInteger);
-    }
-    let mut v: usize = 0;
-    for &b in bytes {
-        v = v
-            .checked_shl(8)
-            .ok_or(RlpError::NonCanonicalInteger)?
-            | (b as usize);
-    }
-    Ok(v)
 }
 
 fn rlp_take_bytes<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], RlpError> {
@@ -163,40 +176,42 @@ fn rlp_take_u64(input: &mut &[u8]) -> Result<u64, RlpError> {
     Ok(v)
 }
 
-fn rlp_take_word(input: &mut &[u8]) -> Result<Word, RlpError> {
+fn rlp_take_u256(input: &mut &[u8]) -> Result<U256, RlpError> {
     let b = rlp_take_bytes(input)?;
     if b.is_empty() {
-        return Ok(0);
+        return Ok(U256::ZERO);
     }
-    if b[0] == 0 || b.len() > 16 {
+    if b[0] == 0 || b.len() > 32 {
         return Err(RlpError::NonCanonicalInteger);
     }
-    let mut v = 0u128;
-    for &byte in b {
-        v = (v << 8) | (byte as u128);
-    }
-    Ok(v)
+    Ok(U256::from_be_slice(b))
 }
 
 /// Encode an EIP-7928 `BlockAccessList` into canonical RLP bytes.
+///
+/// Per EIP-7928:
+/// - `Address` is `bytes20` (fixed 20 bytes)
+/// - `StorageKey`, `StorageValue`, `Balance` are canonical RLP `uint256`
+/// - `BlockAccessIndex`, `Nonce` are canonical RLP `uint64`
+/// - `Bytecode` is raw RLP `bytes`
 pub fn encode_bal_rlp(bal: &BlockAccessList) -> Vec<u8> {
     let mut accounts_payload = Vec::new();
     for acct in &bal.accounts {
         let mut acct_payload = Vec::new();
 
-        // 1. address (20 bytes)
+        // 1. address (bytes20)
         rlp_encode_bytes(&acct.address.0, &mut acct_payload);
 
-        // 2. storage_changes: [[slot, [[block_access_index, new_value], ...]], ...]
+        // 2. storage_changes: [[slot_uint256, [[block_access_index, new_value_uint256], ...]], ...]
         let mut sc_list_payload = Vec::new();
         for sc in &acct.storage_changes {
             let mut slot_entry = Vec::new();
-            rlp_encode_bytes(&sc.slot.0, &mut slot_entry);
+            rlp_encode_u256(sc.slot.to_u256(), &mut slot_entry);
             let mut changes_payload = Vec::new();
             for ch in &sc.changes {
                 let mut pair = Vec::new();
                 rlp_encode_u64(ch.index, &mut pair);
-                rlp_encode_word(ch.value, &mut pair);
+                rlp_encode_u256(ch.value, &mut pair);
                 rlp_encode_list(&pair, &mut changes_payload);
             }
             rlp_encode_list(&changes_payload, &mut slot_entry);
@@ -204,24 +219,24 @@ pub fn encode_bal_rlp(bal: &BlockAccessList) -> Vec<u8> {
         }
         rlp_encode_list(&sc_list_payload, &mut acct_payload);
 
-        // 3. storage_reads: [slot, ...]
+        // 3. storage_reads: [slot_uint256, ...]
         let mut sr_payload = Vec::new();
         for slot in &acct.storage_reads {
-            rlp_encode_bytes(&slot.0, &mut sr_payload);
+            rlp_encode_u256(slot.to_u256(), &mut sr_payload);
         }
         rlp_encode_list(&sr_payload, &mut acct_payload);
 
-        // 4. balance_changes: [[block_access_index, post_balance], ...]
+        // 4. balance_changes: [[block_access_index, post_balance_uint256], ...]
         let mut bc_payload = Vec::new();
         for ch in &acct.balance_changes {
             let mut pair = Vec::new();
             rlp_encode_u64(ch.index, &mut pair);
-            rlp_encode_word(ch.value, &mut pair);
+            rlp_encode_u256(ch.value, &mut pair);
             rlp_encode_list(&pair, &mut bc_payload);
         }
         rlp_encode_list(&bc_payload, &mut acct_payload);
 
-        // 5. nonce_changes: [[block_access_index, new_nonce], ...]
+        // 5. nonce_changes: [[block_access_index, new_nonce_uint64], ...]
         let mut nc_payload = Vec::new();
         for ch in &acct.nonce_changes {
             let mut pair = Vec::new();
@@ -231,7 +246,7 @@ pub fn encode_bal_rlp(bal: &BlockAccessList) -> Vec<u8> {
         }
         rlp_encode_list(&nc_payload, &mut acct_payload);
 
-        // 6. code_changes: [[block_access_index, new_code], ...]
+        // 6. code_changes: [[block_access_index, new_code_bytes], ...]
         let mut cc_payload = Vec::new();
         for ch in &acct.code_changes {
             let mut pair = Vec::new();
@@ -249,7 +264,7 @@ pub fn encode_bal_rlp(bal: &BlockAccessList) -> Vec<u8> {
     out
 }
 
-/// Decode canonical EIP-7928 RLP bytes back into a `BlockAccessList`.
+/// Strictly decode canonical EIP-7928 RLP bytes back into a `BlockAccessList`.
 pub fn decode_bal_rlp(bytes: &[u8]) -> Result<BlockAccessList, RlpError> {
     let mut cursor = bytes;
     let mut accounts_slice = rlp_take_list(&mut cursor)?;
@@ -276,15 +291,7 @@ pub fn decode_bal_rlp(bytes: &[u8]) -> Result<BlockAccessList, RlpError> {
         let mut storage_changes = Vec::new();
         while !sc_list.is_empty() {
             let mut sc_entry = rlp_take_list(&mut sc_list)?;
-            let slot_bytes = rlp_take_bytes(&mut sc_entry)?;
-            if slot_bytes.len() != 32 {
-                return Err(RlpError::InvalidLength {
-                    expected: 32,
-                    got: slot_bytes.len(),
-                });
-            }
-            let mut slot = [0u8; 32];
-            slot.copy_from_slice(slot_bytes);
+            let slot = SlotKey::from_u256(rlp_take_u256(&mut sc_entry)?);
 
             let mut changes_list = rlp_take_list(&mut sc_entry)?;
             if !sc_entry.is_empty() {
@@ -294,32 +301,21 @@ pub fn decode_bal_rlp(bytes: &[u8]) -> Result<BlockAccessList, RlpError> {
             while !changes_list.is_empty() {
                 let mut pair = rlp_take_list(&mut changes_list)?;
                 let index = rlp_take_u64(&mut pair)?;
-                let value = rlp_take_word(&mut pair)?;
+                let value = rlp_take_u256(&mut pair)?;
                 if !pair.is_empty() {
                     return Err(RlpError::TrailingBytes);
                 }
                 changes.push(IndexedChange::new(index, value));
             }
-            storage_changes.push(SlotChanges {
-                slot: SlotKey(slot),
-                changes,
-            });
+            storage_changes.push(SlotChanges { slot, changes });
         }
 
         // storage_reads
         let mut sr_list = rlp_take_list(&mut acct_slice)?;
         let mut storage_reads = Vec::new();
         while !sr_list.is_empty() {
-            let slot_bytes = rlp_take_bytes(&mut sr_list)?;
-            if slot_bytes.len() != 32 {
-                return Err(RlpError::InvalidLength {
-                    expected: 32,
-                    got: slot_bytes.len(),
-                });
-            }
-            let mut slot = [0u8; 32];
-            slot.copy_from_slice(slot_bytes);
-            storage_reads.push(SlotKey(slot));
+            let slot = SlotKey::from_u256(rlp_take_u256(&mut sr_list)?);
+            storage_reads.push(slot);
         }
 
         // balance_changes
@@ -328,7 +324,7 @@ pub fn decode_bal_rlp(bytes: &[u8]) -> Result<BlockAccessList, RlpError> {
         while !bc_list.is_empty() {
             let mut pair = rlp_take_list(&mut bc_list)?;
             let index = rlp_take_u64(&mut pair)?;
-            let value = rlp_take_word(&mut pair)?;
+            let value = rlp_take_u256(&mut pair)?;
             if !pair.is_empty() {
                 return Err(RlpError::TrailingBytes);
             }
@@ -401,6 +397,7 @@ pub fn verify_bal_hash(bal: &BlockAccessList, expected: Hash256) -> Result<Hash2
 
 // ============================================================================
 // Canonical SSZ Serialization & SHA-256 `hash_tree_root` Merkleization
+// (Full 32-byte little-endian `uint256` for StorageKey, StorageValue, Balance)
 // ============================================================================
 
 fn ssz_encode_var_list(items: &[Vec<u8>]) -> Vec<u8> {
@@ -417,9 +414,9 @@ fn ssz_encode_var_list(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn ssz_encode_slot_changes(sc: &SlotChanges) -> Vec<u8> {
-    // Fixed part: slot (32 bytes) + offset to changes list (4 bytes)
-    let mut out = Vec::with_capacity(36 + sc.changes.len() * 24);
-    out.extend_from_slice(&sc.slot.0);
+    // Fixed part: slot (uint256 LE, 32 bytes) + offset to changes list (4 bytes)
+    let mut out = Vec::with_capacity(36 + sc.changes.len() * 40);
+    out.extend_from_slice(&sc.slot.to_u256().to_le_bytes());
     out.extend_from_slice(&36u32.to_le_bytes());
     for ch in &sc.changes {
         out.extend_from_slice(&ch.index.to_le_bytes());
@@ -444,10 +441,10 @@ fn ssz_encode_account_changes(acct: &AccountChanges) -> Vec<u8> {
 
     let mut sr_bytes = Vec::with_capacity(acct.storage_reads.len() * 32);
     for slot in &acct.storage_reads {
-        sr_bytes.extend_from_slice(&slot.0);
+        sr_bytes.extend_from_slice(&slot.to_u256().to_le_bytes());
     }
 
-    let mut bc_bytes = Vec::with_capacity(acct.balance_changes.len() * 24);
+    let mut bc_bytes = Vec::with_capacity(acct.balance_changes.len() * 40);
     for ch in &acct.balance_changes {
         bc_bytes.extend_from_slice(&ch.index.to_le_bytes());
         bc_bytes.extend_from_slice(&ch.value.to_le_bytes());
@@ -478,7 +475,7 @@ fn ssz_encode_account_changes(acct: &AccountChanges) -> Vec<u8> {
     out
 }
 
-/// Encode an EIP-7928 `BlockAccessList` in canonical SSZ format.
+/// Encode an EIP-7928 `BlockAccessList` in canonical SSZ format (full 256-bit words).
 pub fn encode_bal_ssz(bal: &BlockAccessList) -> Vec<u8> {
     let items: Vec<Vec<u8>> = bal.accounts.iter().map(ssz_encode_account_changes).collect();
     ssz_encode_var_list(&items)
@@ -525,10 +522,8 @@ fn ssz_u64_chunk(v: BlockAccessIndex) -> Hash256 {
     Hash256(c)
 }
 
-fn ssz_word_chunk(v: Word) -> Hash256 {
-    let mut c = [0u8; 32];
-    c[..16].copy_from_slice(&v.to_le_bytes());
-    Hash256(c)
+fn ssz_u256_chunk(v: Word) -> Hash256 {
+    Hash256(v.to_le_bytes())
 }
 
 /// Compute the SSZ SHA-256 `hash_tree_root` of an EIP-7928 `BlockAccessList`.
@@ -547,23 +542,27 @@ pub fn bal_ssz_hash_tree_root(bal: &BlockAccessList) -> Hash256 {
                     let ch_roots: Vec<Hash256> = sc
                         .changes
                         .iter()
-                        .map(|c| sha256_pair(ssz_u64_chunk(c.index), ssz_word_chunk(c.value)))
+                        .map(|c| sha256_pair(ssz_u64_chunk(c.index), ssz_u256_chunk(c.value)))
                         .collect();
                     let ch_list_root = ssz_mix_in_length(ssz_merkleize(ch_roots), sc.changes.len());
-                    sha256_pair(Hash256(sc.slot.0), ch_list_root)
+                    sha256_pair(ssz_u256_chunk(sc.slot.to_u256()), ch_list_root)
                 })
                 .collect();
             let sc_list_root =
                 ssz_mix_in_length(ssz_merkleize(sc_roots), acct.storage_changes.len());
 
-            let sr_chunks: Vec<Hash256> = acct.storage_reads.iter().map(|s| Hash256(s.0)).collect();
+            let sr_chunks: Vec<Hash256> = acct
+                .storage_reads
+                .iter()
+                .map(|s| ssz_u256_chunk(s.to_u256()))
+                .collect();
             let sr_list_root =
                 ssz_mix_in_length(ssz_merkleize(sr_chunks), acct.storage_reads.len());
 
             let bc_roots: Vec<Hash256> = acct
                 .balance_changes
                 .iter()
-                .map(|c| sha256_pair(ssz_u64_chunk(c.index), ssz_word_chunk(c.value)))
+                .map(|c| sha256_pair(ssz_u64_chunk(c.index), ssz_u256_chunk(c.value)))
                 .collect();
             let bc_list_root =
                 ssz_mix_in_length(ssz_merkleize(bc_roots), acct.balance_changes.len());

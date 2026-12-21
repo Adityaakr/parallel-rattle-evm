@@ -1,4 +1,4 @@
-//! Parallel EIP-7928 block execution and validation (`together.rs`).
+//! Parallel EIP-7928 block execution and complete BAL validation (`together.rs`).
 //!
 //! Executes all phases of an Ethereum block concurrently against their
 //! reconstructed EIP-7928 pre-states (`plan.rs` + `accesses.rs`):
@@ -6,12 +6,12 @@
 //! - Indices `1..=n`: Block transactions across OS worker threads (`std::thread::scope`)
 //! - Index `n + 1`: Post-execution EIP-4895 validator withdrawals
 //!
-//! Validates the Keccak-256 `block_access_list_hash` commitment, canonical
-//! EIP-7928 ordering, and every phase's read/write footprint against the BAL,
-//! then assembles the final post-block world state.
-//!
-//! Corresponds to the parallel-equals-sequential equivalence theorems proved in
-//! `proofs/src/Together.antt` and specified in `rattle/src/together.rt`.
+//! Enforces:
+//! 1. Header `block_access_list_hash` Keccak-256 verification
+//! 2. Canonical BAL ordering, non-empty `SlotChanges`, disjoint `storage_changes` & `storage_reads`, index bounds
+//! 3. Intrinsic transaction validity & block gas limit (`BlockExecutionError::InvalidTransaction`)
+//! 4. Exact read completeness, read soundness (no phantom accounts/storage_reads), write soundness, and write completeness (no phantom writes)
+//! 5. Real Ethereum Yellow Paper MPT `state_root` and `receipts_root` commitments
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,32 +23,56 @@ use crate::encoding::{
     verify_bal_hash,
 };
 use crate::evm::{apply_trace, execute_tx};
+use crate::mpt::receipts_trie_root;
 use crate::plan::{reconstruct_final_state, TxPreStateView};
 use crate::system_calls::{
     execute_post_execution_withdrawals, execute_pre_execution_system_calls, SystemCallContext,
 };
 use crate::types::{
-    Address, BlockAccessIndex, BlockEnv, SlotKey, Transaction, TxAccessTrace, TxExecutionOutcome,
-    TxReceipt, Word, WorldState,
+    Address, BlockAccessIndex, BlockEnv, InvalidTransactionError, SlotKey, Transaction,
+    TxAccessTrace, TxExecutionOutcome, TxReceipt, Word, WorldState,
 };
 
-/// Result of executing a full block (either sequentially or in parallel).
+/// Result of executing a valid block (either sequentially or in parallel).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockExecutionResult {
     pub final_state: WorldState,
+    /// Real Ethereum Yellow Paper Merkle Patricia Trie (MPT) world state root.
+    pub state_root: Hash256,
+    /// Real Ethereum MPT receipts trie root.
+    pub receipts_root: Hash256,
     pub receipts: Vec<TxReceipt>,
+    pub cumulative_gas_used: u64,
     pub bal: BlockAccessList,
     /// EIP-7928 `block_access_list_hash = keccak256(rlp.encode(bal))`.
     pub bal_hash: Hash256,
     /// Canonical SSZ SHA-256 `hash_tree_root(bal)`.
     pub ssz_root: Hash256,
-    /// Encoded byte sizes for telemetry.
     pub rlp_size: usize,
     pub ssz_size: usize,
 }
 
+/// Top-level block execution error distinguishing invalid transactions from BAL mismatches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockExecutionError {
+    InvalidTransaction(InvalidTransactionError),
+    Validation(ParallelValidationError),
+}
+
+impl From<InvalidTransactionError> for BlockExecutionError {
+    fn from(e: InvalidTransactionError) -> Self {
+        Self::InvalidTransaction(e)
+    }
+}
+
+impl From<ParallelValidationError> for BlockExecutionError {
+    fn from(e: ParallelValidationError) -> Self {
+        Self::Validation(e)
+    }
+}
+
 /// Detailed validation failure when a supplied EIP-7928 BAL does not match header
-/// commitments or actual execution.
+/// commitments, canonical invariants, or actual execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParallelValidationError {
     BalHashMismatch {
@@ -62,6 +86,13 @@ pub enum ParallelValidationError {
     },
     UndeclaredStorageRead {
         tx_index: BlockAccessIndex,
+        address: Address,
+        slot: SlotKey,
+    },
+    PhantomBalAccount {
+        address: Address,
+    },
+    PhantomBalStorageRead {
         address: Address,
         slot: SlotKey,
     },
@@ -88,9 +119,17 @@ fn build_result(
     let ssz = encode_bal_ssz(&bal);
     let bal_hash = crate::crypto::keccak256(&rlp);
     let ssz_root = bal_ssz_hash_tree_root(&bal);
+    let state_root = final_state.state_root();
+    let receipts_root = receipts_trie_root(&receipts);
+    let cumulative_gas_used = receipts
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.gas_used));
     BlockExecutionResult {
         final_state,
+        state_root,
+        receipts_root,
         receipts,
+        cumulative_gas_used,
         bal,
         bal_hash,
         ssz_root,
@@ -99,19 +138,48 @@ fn build_result(
     }
 }
 
+fn check_block_gas_limit(
+    receipts: &[TxReceipt],
+    block_gas_limit: u64,
+) -> Result<(), InvalidTransactionError> {
+    let mut cumulative: u64 = 0;
+    for r in receipts {
+        cumulative = cumulative.saturating_add(r.gas_used);
+        if cumulative > block_gas_limit {
+            return Err(InvalidTransactionError::BlockGasLimitExceeded {
+                tx_index: r.tx_index,
+                cumulative_gas: cumulative,
+                block_gas_limit,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Sequential reference block executor for transaction-only blocks (`1..=n`).
 pub fn execute_block_sequential(
     initial_state: &WorldState,
     env: &BlockEnv,
     txs: &[Transaction],
-) -> BlockExecutionResult {
+) -> Result<BlockExecutionResult, BlockExecutionError> {
     let mut state = initial_state.clone();
     let mut receipts = Vec::with_capacity(txs.len());
     let mut indexed_traces: Vec<(BlockAccessIndex, TxAccessTrace)> = Vec::with_capacity(txs.len());
+    let mut cumulative_gas: u64 = 0;
 
     for (i, tx) in txs.iter().enumerate() {
         let tx_index = (i + 1) as BlockAccessIndex;
-        let outcome = execute_tx(&state, env, tx, tx_index);
+        let outcome = execute_tx(&state, env, tx, tx_index)?;
+        cumulative_gas = cumulative_gas.saturating_add(outcome.receipt.gas_used);
+        if cumulative_gas > env.gas_limit {
+            return Err(BlockExecutionError::InvalidTransaction(
+                InvalidTransactionError::BlockGasLimitExceeded {
+                    tx_index,
+                    cumulative_gas,
+                    block_gas_limit: env.gas_limit,
+                },
+            ));
+        }
         apply_trace(&mut state, &outcome.trace);
         receipts.push(outcome.receipt);
         indexed_traces.push((tx_index, outcome.trace));
@@ -119,23 +187,21 @@ pub fn execute_block_sequential(
 
     state.canonicalize();
     let bal = BlockAccessList::from_traces(&indexed_traces);
-    build_result(state, receipts, bal)
+    Ok(build_result(state, receipts, bal))
 }
 
-/// Sequential reference executor for a complete 3-phase EIP-7928 block:
-/// - `block_access_index = 0`: Pre-execution system calls (EIP-4788 + EIP-2935)
-/// - `block_access_index = 1..=n`: Transactions
-/// - `block_access_index = n + 1`: Post-execution withdrawals (EIP-4895)
+/// Sequential reference executor for a complete 3-phase EIP-7928 block (`0`, `1..=n`, `n+1`).
 pub fn execute_full_block_sequential(
     initial_state: &WorldState,
     env: &BlockEnv,
     txs: &[Transaction],
     sys_ctx: &SystemCallContext,
-) -> BlockExecutionResult {
+) -> Result<BlockExecutionResult, BlockExecutionError> {
     let mut state = initial_state.clone();
     let mut receipts = Vec::with_capacity(txs.len());
     let mut indexed_traces: Vec<(BlockAccessIndex, TxAccessTrace)> =
         Vec::with_capacity(txs.len() + 2);
+    let mut cumulative_gas: u64 = 0;
 
     // Phase 0: Pre-execution system calls (index = 0)
     let pre_trace = execute_pre_execution_system_calls(&state, sys_ctx);
@@ -145,7 +211,17 @@ pub fn execute_full_block_sequential(
     // Phase 1..=n: Block transactions
     for (i, tx) in txs.iter().enumerate() {
         let tx_index = (i + 1) as BlockAccessIndex;
-        let outcome = execute_tx(&state, env, tx, tx_index);
+        let outcome = execute_tx(&state, env, tx, tx_index)?;
+        cumulative_gas = cumulative_gas.saturating_add(outcome.receipt.gas_used);
+        if cumulative_gas > env.gas_limit {
+            return Err(BlockExecutionError::InvalidTransaction(
+                InvalidTransactionError::BlockGasLimitExceeded {
+                    tx_index,
+                    cumulative_gas,
+                    block_gas_limit: env.gas_limit,
+                },
+            ));
+        }
         apply_trace(&mut state, &outcome.trace);
         receipts.push(outcome.receipt);
         indexed_traces.push((tx_index, outcome.trace));
@@ -159,15 +235,20 @@ pub fn execute_full_block_sequential(
 
     state.canonicalize();
     let bal = BlockAccessList::from_traces(&indexed_traces);
-    build_result(state, receipts, bal)
+    Ok(build_result(state, receipts, bal))
 }
 
-/// Validate any set of `(block_access_index, TxAccessTrace)` entries against `bal`
-/// with exact read-completeness, write-soundness, and write-completeness (no phantom writes).
+/// Complete EIP-7928 BAL validation against observed execution traces:
+/// 1. **Read completeness**: every observed account & storage read is present in `bal`
+/// 2. **Write soundness**: every observed write matches `bal` at `(tx_index, field)` with identical value
+/// 3. **Write completeness**: every write entry in `bal` was actually produced (zero phantom writes)
+/// 4. **Read soundness**: every account & `storage_reads` entry in `bal` was actually touched (zero phantom accounts/reads)
 pub fn validate_indexed_traces_against_bal(
     bal: &BlockAccessList,
     indexed_traces: &[(BlockAccessIndex, &TxAccessTrace)],
 ) -> Result<(), ParallelValidationError> {
+    let mut observed_accounts: BTreeSet<Address> = BTreeSet::new();
+    let mut observed_storage_reads: BTreeSet<(Address, SlotKey)> = BTreeSet::new();
     let mut observed_balance_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
     let mut observed_nonce_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
     let mut observed_code_writes: BTreeSet<(BlockAccessIndex, Address)> = BTreeSet::new();
@@ -176,6 +257,7 @@ pub fn validate_indexed_traces_against_bal(
 
     for &(tx_index, trace) in indexed_traces {
         for &addr in &trace.accounts_read {
+            observed_accounts.insert(addr);
             if bal.find_account(addr).is_none() {
                 return Err(ParallelValidationError::UndeclaredAccountRead {
                     tx_index,
@@ -185,6 +267,8 @@ pub fn validate_indexed_traces_against_bal(
         }
 
         for &(addr, slot) in &trace.storage_reads {
+            observed_accounts.insert(addr);
+            observed_storage_reads.insert((addr, slot));
             let ok = bal
                 .find_account(addr)
                 .is_some_and(|acct| acct.has_storage_access(slot));
@@ -198,6 +282,7 @@ pub fn validate_indexed_traces_against_bal(
         }
 
         for (&addr, &val) in &trace.balance_writes {
+            observed_accounts.insert(addr);
             let expected = bal
                 .find_account(addr)
                 .and_then(|a| change_at(&a.balance_changes, tx_index))
@@ -214,6 +299,7 @@ pub fn validate_indexed_traces_against_bal(
         }
 
         for (&addr, &nonce) in &trace.nonce_writes {
+            observed_accounts.insert(addr);
             let expected = bal
                 .find_account(addr)
                 .and_then(|a| change_at(&a.nonce_changes, tx_index))
@@ -230,6 +316,7 @@ pub fn validate_indexed_traces_against_bal(
         }
 
         for (addr, code) in &trace.code_writes {
+            observed_accounts.insert(*addr);
             let expected = bal
                 .find_account(*addr)
                 .and_then(|a| change_at(&a.code_changes, tx_index));
@@ -245,6 +332,7 @@ pub fn validate_indexed_traces_against_bal(
         }
 
         for (&(addr, slot), &val) in &trace.storage_writes {
+            observed_accounts.insert(addr);
             let expected = bal
                 .find_account(addr)
                 .and_then(|a| a.find_slot_changes(slot))
@@ -262,8 +350,21 @@ pub fn validate_indexed_traces_against_bal(
         }
     }
 
-    // Check write completeness: every BAL change entry must match an observed write.
+    // Complete soundness sweep: reject phantom accounts, phantom storage_reads, and phantom writes.
     for acct in &bal.accounts {
+        if !observed_accounts.contains(&acct.address) {
+            return Err(ParallelValidationError::PhantomBalAccount {
+                address: acct.address,
+            });
+        }
+        for &slot in &acct.storage_reads {
+            if !observed_storage_reads.contains(&(acct.address, slot)) {
+                return Err(ParallelValidationError::PhantomBalStorageRead {
+                    address: acct.address,
+                    slot,
+                });
+            }
+        }
         for c in &acct.balance_changes {
             if !observed_balance_writes.contains(&(c.index, acct.address)) {
                 return Err(ParallelValidationError::PhantomBalWrite {
@@ -331,9 +432,10 @@ pub fn execute_block_parallel(
     txs: &[Transaction],
     bal: &BlockAccessList,
     num_threads: usize,
-) -> Result<BlockExecutionResult, ParallelValidationError> {
+) -> Result<BlockExecutionResult, BlockExecutionError> {
     let max_index = txs.len() as BlockAccessIndex;
-    bal.validate_ordering(max_index)
+    let min_index = if txs.is_empty() { 0 } else { 1 };
+    bal.validate_ordering_range(min_index, max_index)
         .map_err(ParallelValidationError::InvalidBalOrdering)?;
 
     if txs.is_empty() {
@@ -345,40 +447,47 @@ pub fn execute_block_parallel(
     let workers = num_threads.max(1).min(txs.len());
     let chunk_size = txs.len().div_ceil(workers);
 
-    let chunk_results: Vec<Vec<(usize, TxExecutionOutcome)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for (chunk_idx, chunk) in txs.chunks(chunk_size).enumerate() {
-            let base_offset = chunk_idx * chunk_size;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(chunk.len());
-                for (offset, tx) in chunk.iter().enumerate() {
-                    let idx = base_offset + offset;
-                    let tx_index = (idx + 1) as BlockAccessIndex;
-                    let prestate = TxPreStateView::new(initial_state, bal, tx_index);
-                    let outcome = execute_tx(&prestate, env, tx, tx_index);
-                    local.push((idx, outcome));
-                }
-                local
-            }));
-        }
+    let chunk_results: Vec<Vec<(usize, Result<TxExecutionOutcome, InvalidTransactionError>)>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for (chunk_idx, chunk) in txs.chunks(chunk_size).enumerate() {
+                let base_offset = chunk_idx * chunk_size;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (offset, tx) in chunk.iter().enumerate() {
+                        let idx = base_offset + offset;
+                        let tx_index = (idx + 1) as BlockAccessIndex;
+                        let prestate = TxPreStateView::new(initial_state, bal, tx_index);
+                        let outcome = execute_tx(&prestate, env, tx, tx_index);
+                        local.push((idx, outcome));
+                    }
+                    local
+                }));
+            }
 
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("parallel EVM worker panicked"))
-            .collect()
-    });
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("parallel EVM worker panicked"))
+                .collect()
+        });
 
-    let mut ordered_map: BTreeMap<usize, TxExecutionOutcome> = BTreeMap::new();
+    let mut ordered_map: BTreeMap<usize, Result<TxExecutionOutcome, InvalidTransactionError>> =
+        BTreeMap::new();
     for part in chunk_results {
         for (idx, outcome) in part {
             ordered_map.insert(idx, outcome);
         }
     }
 
-    let outcomes: Vec<TxExecutionOutcome> = ordered_map.into_values().collect();
+    let mut outcomes = Vec::with_capacity(txs.len());
+    for (_, res) in ordered_map {
+        outcomes.push(res?);
+    }
+
     validate_outcomes_against_bal(bal, &outcomes)?;
 
-    let receipts = outcomes.into_iter().map(|o| o.receipt).collect();
+    let receipts: Vec<TxReceipt> = outcomes.into_iter().map(|o| o.receipt).collect();
+    check_block_gas_limit(&receipts, env.gas_limit)?;
     let final_state = reconstruct_final_state(initial_state, bal, max_index);
 
     Ok(build_result(final_state, receipts, bal.clone()))
@@ -386,10 +495,6 @@ pub fn execute_block_parallel(
 
 /// Execute a complete 3-phase EIP-7928 block (`0` pre-exec, `1..=n` txs, `n+1` withdrawals)
 /// **in parallel** with optional Keccak-256 `block_access_list_hash` header verification.
-///
-/// Even phase `0` (EIP-4788 / EIP-2935) and phase `n + 1` (EIP-4895 withdrawals)
-/// execute concurrently alongside transactions `1..=n` because every phase reads
-/// its reconstructed pre-state from `TxPreStateView`!
 pub fn execute_full_block_parallel(
     initial_state: &WorldState,
     env: &BlockEnv,
@@ -398,7 +503,7 @@ pub fn execute_full_block_parallel(
     bal: &BlockAccessList,
     expected_bal_hash: Option<Hash256>,
     num_threads: usize,
-) -> Result<BlockExecutionResult, ParallelValidationError> {
+) -> Result<BlockExecutionResult, BlockExecutionError> {
     if let Some(expected) = expected_bal_hash {
         verify_bal_hash(bal, expected).map_err(|m| ParallelValidationError::BalHashMismatch {
             expected: m.expected,
@@ -407,24 +512,21 @@ pub fn execute_full_block_parallel(
     }
 
     let post_index = (txs.len() + 1) as BlockAccessIndex;
-    bal.validate_ordering(post_index)
+    bal.validate_ordering_range(0, post_index)
         .map_err(ParallelValidationError::InvalidBalOrdering)?;
 
-    let (pre_trace, outcomes, post_trace) = std::thread::scope(|scope| {
-        // Phase 0: Pre-execution system calls at index 0
+    let (pre_trace, tx_results, post_trace) = std::thread::scope(|scope| {
         let pre_handle = scope.spawn(|| {
             let prestate = TxPreStateView::new(initial_state, bal, 0);
             execute_pre_execution_system_calls(&prestate, sys_ctx)
         });
 
-        // Phase n+1: Post-execution withdrawals at index n+1
         let post_handle = scope.spawn(|| {
             let prestate = TxPreStateView::new(initial_state, bal, post_index);
             execute_post_execution_withdrawals(&prestate, &sys_ctx.withdrawals)
         });
 
-        // Phase 1..=n: Parallel transaction workers
-        let tx_outcomes = if txs.is_empty() {
+        let tx_res = if txs.is_empty() {
             Vec::new()
         } else {
             let workers = num_threads.max(1).min(txs.len());
@@ -444,7 +546,8 @@ pub fn execute_full_block_parallel(
                     local
                 }));
             }
-            let mut ordered: BTreeMap<usize, TxExecutionOutcome> = BTreeMap::new();
+            let mut ordered: BTreeMap<usize, Result<TxExecutionOutcome, InvalidTransactionError>> =
+                BTreeMap::new();
             for h in handles {
                 for (idx, outcome) in h.join().expect("parallel EVM worker panicked") {
                     ordered.insert(idx, outcome);
@@ -455,8 +558,13 @@ pub fn execute_full_block_parallel(
 
         let pre = pre_handle.join().expect("pre-exec worker panicked");
         let post = post_handle.join().expect("post-exec worker panicked");
-        (pre, tx_outcomes, post)
+        (pre, tx_res, post)
     });
+
+    let mut outcomes = Vec::with_capacity(txs.len());
+    for res in tx_results {
+        outcomes.push(res?);
+    }
 
     let mut all_traces: Vec<(BlockAccessIndex, &TxAccessTrace)> =
         Vec::with_capacity(outcomes.len() + 2);
@@ -468,16 +576,16 @@ pub fn execute_full_block_parallel(
 
     validate_indexed_traces_against_bal(bal, &all_traces)?;
 
-    let receipts = outcomes.into_iter().map(|o| o.receipt).collect();
+    let receipts: Vec<TxReceipt> = outcomes.into_iter().map(|o| o.receipt).collect();
+    check_block_gas_limit(&receipts, env.gas_limit)?;
     let final_state = reconstruct_final_state(initial_state, bal, post_index);
 
-    // Confirm computed hash matches block_access_list_hash(bal)
     let res = build_result(final_state, receipts, bal.clone());
     debug_assert_eq!(res.bal_hash, block_access_list_hash(bal));
     Ok(res)
 }
 
-/// Helper to summarize state diff counts for demos and telemetry.
+/// Summary statistics for telemetry and demos.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BalStats {
     pub accounts: usize,
@@ -511,7 +619,7 @@ pub fn summarize_bal(bal: &BlockAccessList) -> BalStats {
     stats
 }
 
-/// Convenience helper for encoding a u64 into big-endian 8-byte calldata argument.
-pub fn encode_u64_arg(v: Word) -> [u8; 8] {
-    (v as u64).to_be_bytes()
+/// Encode a `Word` (`U256`) as a standard 32-byte ABI big-endian calldata argument.
+pub fn encode_u256_arg(v: impl Into<Word>) -> [u8; 32] {
+    v.into().to_be_bytes()
 }

@@ -1,50 +1,120 @@
-//! Deterministic mini-EVM transaction executor with exact EIP-7928 access tracking.
+//! Deterministic Ethereum EVM executor with exact EIP-7928 access tracking.
 //!
-//! Supports ETH value transfers, gas accounting, contract deployment, and a compact
-//! stack-based bytecode VM (`SLOAD`, `SSTORE`, arithmetic, comparisons, jumps,
-//! calldata, `RETURN`, `REVERT`) so realistic multi-tx Ethereum blocks (transfers,
-//! ERC-20 token ledgers, AMM swaps, contested storage) can be executed both
-//! sequentially and in parallel against EIP-7928 reconstructed pre-states.
+//! Features full 256-bit `U256` execution semantics:
+//! - Strict separation of **intrinsic transaction validity** (`Err(InvalidTransactionError)`,
+//!   invalidating the block) vs **runtime execution reverts** (`Ok` with `receipt.success = false`)
+//! - EIP-2028 calldata intrinsic gas & EIP-1559 base fee / priority fee accounting
+//! - EIP-2929 warm/cold storage & account access gas accounting
+//! - EIP-1153 transient storage (`TLOAD`/`TSTORE`, tx-scoped & reverted on `REVERT`)
+//! - EIP-3855 `PUSH0` + `PUSH1..PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, 1024 stack limit
+//! - Byte-addressed EVM memory (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`) with quadratic gas
+//! - `KECCAK256`, `LOG0..LOG4`, `CALL`, `DELEGATECALL`, `STATICCALL` (with write protection)
+//! - Yellow Paper `CREATE` address derivation (`keccak256(rlp([sender, nonce]))[12..32]`)
+//! - Real `JUMPDEST` validity analysis (skipping `PUSH1..PUSH32` immediate data bytes)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::crypto::{keccak256, Hash256};
+use crate::encoding::{rlp_encode_bytes, rlp_encode_list, rlp_encode_u64};
 use crate::types::{
-    Address, BlockAccessIndex, BlockEnv, SlotKey, Transaction, TxAccessTrace, TxExecutionOutcome,
-    TxReceipt, Word, WorldState,
+    Address, BlockAccessIndex, BlockEnv, InvalidTransactionError, Log, SlotKey, Transaction,
+    TxAccessTrace, TxExecutionOutcome, TxReceipt, Word, WorldState,
 };
+use crate::u256::U256;
 
-/// Minimal EVM opcode set.
+/// Standard Ethereum EVM opcodes.
 pub mod op {
     pub const STOP: u8 = 0x00;
     pub const ADD: u8 = 0x01;
     pub const MUL: u8 = 0x02;
     pub const SUB: u8 = 0x03;
     pub const DIV: u8 = 0x04;
+    pub const SDIV: u8 = 0x05;
+    pub const MOD: u8 = 0x06;
+    pub const SMOD: u8 = 0x07;
+    pub const ADDMOD: u8 = 0x08;
+    pub const MULMOD: u8 = 0x09;
+    pub const EXP: u8 = 0x0a;
+    pub const SIGNEXTEND: u8 = 0x0b;
+
     pub const LT: u8 = 0x10;
     pub const GT: u8 = 0x11;
+    pub const SLT: u8 = 0x12;
+    pub const SGT: u8 = 0x13;
     pub const EQ: u8 = 0x14;
     pub const ISZERO: u8 = 0x15;
+    pub const AND: u8 = 0x16;
+    pub const OR: u8 = 0x17;
+    pub const XOR: u8 = 0x18;
+    pub const NOT: u8 = 0x19;
+    pub const BYTE: u8 = 0x1a;
+    pub const SHL: u8 = 0x1b;
+    pub const SHR: u8 = 0x1c;
+    pub const SAR: u8 = 0x1d;
+
+    pub const KECCAK256: u8 = 0x20;
+
+    pub const ADDRESS: u8 = 0x30;
+    pub const BALANCE: u8 = 0x31;
+    pub const ORIGIN: u8 = 0x32;
     pub const CALLER: u8 = 0x33;
     pub const CALLVALUE: u8 = 0x34;
     pub const CALLDATALOAD: u8 = 0x35;
+    pub const CALLDATASIZE: u8 = 0x36;
+    pub const CALLDATACOPY: u8 = 0x37;
+    pub const CODESIZE: u8 = 0x38;
+    pub const CODECOPY: u8 = 0x39;
+    pub const GASPRICE: u8 = 0x3a;
+    pub const EXTCODESIZE: u8 = 0x3b;
+    pub const RETURNDATASIZE: u8 = 0x3d;
+    pub const RETURNDATACOPY: u8 = 0x3e;
+    pub const EXTCODEHASH: u8 = 0x3f;
+
+    pub const COINBASE: u8 = 0x41;
+    pub const TIMESTAMP: u8 = 0x42;
+    pub const NUMBER: u8 = 0x43;
+    pub const GASLIMIT: u8 = 0x45;
+    pub const CHAINID: u8 = 0x46;
+    pub const SELFBALANCE: u8 = 0x47;
+    pub const BASEFEE: u8 = 0x48;
+
     pub const POP: u8 = 0x50;
+    pub const MLOAD: u8 = 0x51;
+    pub const MSTORE: u8 = 0x52;
+    pub const MSTORE8: u8 = 0x53;
     pub const SLOAD: u8 = 0x54;
     pub const SSTORE: u8 = 0x55;
     pub const JUMP: u8 = 0x56;
     pub const JUMPI: u8 = 0x57;
+    pub const PC: u8 = 0x58;
+    pub const MSIZE: u8 = 0x59;
+    pub const GAS: u8 = 0x5a;
     pub const JUMPDEST: u8 = 0x5b;
+    pub const TLOAD: u8 = 0x5c;
+    pub const TSTORE: u8 = 0x5d;
+    pub const PUSH0: u8 = 0x5f;
     pub const PUSH1: u8 = 0x60;
     pub const PUSH8: u8 = 0x67;
+    pub const PUSH32: u8 = 0x7f;
     pub const DUP1: u8 = 0x80;
     pub const DUP2: u8 = 0x81;
+    pub const DUP16: u8 = 0x8f;
     pub const SWAP1: u8 = 0x90;
-    pub const RETURN_TOP: u8 = 0xf3;
+    pub const SWAP16: u8 = 0x9f;
+
+    pub const LOG0: u8 = 0xa0;
+    pub const LOG4: u8 = 0xa4;
+
+    pub const CALL: u8 = 0xf1;
+    pub const RETURN: u8 = 0xf3;
+    pub const DELEGATECALL: u8 = 0xf4;
+    pub const STATICCALL: u8 = 0xfa;
     pub const REVERT: u8 = 0xfd;
+    pub const INVALID: u8 = 0xfe;
 }
 
-/// Abstract read-only state provider so the exact same EVM transition function runs
-/// identically over both a mutable sequential `WorldState` and a parallel
-/// `TxPreStateView`.
+/// Abstract read-only state provider so the exact same EVM runs identically over
+/// sequential `WorldState` and parallel `TxPreStateView`.
 pub trait StateReader {
     fn balance(&self, addr: Address) -> Word;
     fn nonce(&self, addr: Address) -> u64;
@@ -88,26 +158,60 @@ impl<'a> StateReader for crate::plan::TxPreStateView<'a> {
     }
 }
 
-const INTRINSIC_GAS: u64 = 21_000;
-const SLOAD_GAS: u64 = 2_100;
-const SSTORE_GAS: u64 = 5_000;
-const STEP_GAS: u64 = 3;
+const TX_BASE_GAS: u64 = 21_000;
+const TX_CREATE_GAS: u64 = 32_000;
+const CALLDATA_ZERO_GAS: u64 = 4;
+const CALLDATA_NONZERO_GAS: u64 = 16;
+const COLD_SLOAD_GAS: u64 = 2_100;
+const WARM_STORAGE_READ_GAS: u64 = 100;
+const COLD_ACCOUNT_ACCESS_GAS: u64 = 2_600;
+const SSTORE_SET_GAS: u64 = 20_000;
+const SSTORE_RESET_GAS: u64 = 2_900;
+const MAX_STACK_DEPTH: usize = 1024;
+const MAX_CALL_DEPTH: usize = 64;
 
-/// Deterministic contract creation address derived from `(sender, nonce)`.
-pub fn create_address(sender: Address, nonce: u64) -> Address {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in &sender.0 {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+/// Compute EIP-2028 intrinsic gas for a transaction.
+pub fn intrinsic_gas(tx: &Transaction) -> u64 {
+    let mut gas = TX_BASE_GAS;
+    if tx.to.is_none() {
+        gas = gas.saturating_add(TX_CREATE_GAS);
     }
-    for &b in &nonce.to_be_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    for &b in &tx.data {
+        gas = gas.saturating_add(if b == 0 {
+            CALLDATA_ZERO_GAS
+        } else {
+            CALLDATA_NONZERO_GAS
+        });
     }
-    Address::from_u64(h | 0x0001_0000_0000_0000)
+    gas
 }
 
-/// Overlay that tracks reads and staged writes during a single transaction.
+/// Official Ethereum Yellow Paper `CREATE` address formula:
+/// `keccak256(rlp([sender, nonce]))[12..32]`.
+pub fn create_address(sender: Address, nonce: u64) -> Address {
+    let mut payload = Vec::new();
+    rlp_encode_bytes(&sender.0, &mut payload);
+    rlp_encode_u64(nonce, &mut payload);
+    let mut encoded = Vec::new();
+    rlp_encode_list(&payload, &mut encoded);
+    let digest = keccak256(&encoded);
+    let mut addr = [0u8; 20];
+    addr.copy_from_slice(&digest.0[12..32]);
+    Address(addr)
+}
+
+/// Snapshot of revertible state inside a transaction or nested sub-call.
+#[derive(Clone)]
+struct OverlaySnapshot {
+    staged_balances: BTreeMap<Address, Word>,
+    staged_nonces: BTreeMap<Address, u64>,
+    staged_code: BTreeMap<Address, Vec<u8>>,
+    staged_storage: BTreeMap<(Address, SlotKey), Word>,
+    transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    logs_len: usize,
+}
+
+/// Overlay tracking reads, staged writes, EIP-2929 warm sets, EIP-1153 transient storage, and logs.
 struct TxOverlay<'a, S: StateReader> {
     base: &'a S,
     trace: TxAccessTrace,
@@ -115,6 +219,10 @@ struct TxOverlay<'a, S: StateReader> {
     staged_nonces: BTreeMap<Address, u64>,
     staged_code: BTreeMap<Address, Vec<u8>>,
     staged_storage: BTreeMap<(Address, SlotKey), Word>,
+    transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    warm_accounts: BTreeSet<Address>,
+    warm_slots: BTreeSet<(Address, SlotKey)>,
+    logs: Vec<Log>,
 }
 
 impl<'a, S: StateReader> TxOverlay<'a, S> {
@@ -126,44 +234,80 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
             staged_nonces: BTreeMap::new(),
             staged_code: BTreeMap::new(),
             staged_storage: BTreeMap::new(),
+            transient_storage: BTreeMap::new(),
+            warm_accounts: BTreeSet::new(),
+            warm_slots: BTreeSet::new(),
+            logs: Vec::new(),
+        }
+    }
+
+    fn snapshot(&self) -> OverlaySnapshot {
+        OverlaySnapshot {
+            staged_balances: self.staged_balances.clone(),
+            staged_nonces: self.staged_nonces.clone(),
+            staged_code: self.staged_code.clone(),
+            staged_storage: self.staged_storage.clone(),
+            transient_storage: self.transient_storage.clone(),
+            logs_len: self.logs.len(),
+        }
+    }
+
+    fn revert_to(&mut self, snap: OverlaySnapshot) {
+        self.staged_balances = snap.staged_balances;
+        self.staged_nonces = snap.staged_nonces;
+        self.staged_code = snap.staged_code;
+        self.staged_storage = snap.staged_storage;
+        self.transient_storage = snap.transient_storage;
+        self.logs.truncate(snap.logs_len);
+    }
+
+    fn warm_account_cost(&mut self, addr: Address) -> u64 {
+        if self.warm_accounts.insert(addr) {
+            COLD_ACCOUNT_ACCESS_GAS
+        } else {
+            WARM_STORAGE_READ_GAS
+        }
+    }
+
+    fn warm_slot_cost(&mut self, addr: Address, slot: SlotKey) -> u64 {
+        if self.warm_slots.insert((addr, slot)) {
+            COLD_SLOAD_GAS
+        } else {
+            WARM_STORAGE_READ_GAS
         }
     }
 
     fn read_balance(&mut self, addr: Address) -> Word {
         self.trace.accounts_read.insert(addr);
-        if let Some(&v) = self.staged_balances.get(&addr) {
-            v
-        } else {
-            self.base.balance(addr)
-        }
+        self.staged_balances
+            .get(&addr)
+            .copied()
+            .unwrap_or_else(|| self.base.balance(addr))
     }
 
     fn read_nonce(&mut self, addr: Address) -> u64 {
         self.trace.accounts_read.insert(addr);
-        if let Some(&v) = self.staged_nonces.get(&addr) {
-            v
-        } else {
-            self.base.nonce(addr)
-        }
+        self.staged_nonces
+            .get(&addr)
+            .copied()
+            .unwrap_or_else(|| self.base.nonce(addr))
     }
 
     fn read_code(&mut self, addr: Address) -> Vec<u8> {
         self.trace.accounts_read.insert(addr);
-        if let Some(c) = self.staged_code.get(&addr) {
-            c.clone()
-        } else {
-            self.base.code(addr).to_vec()
-        }
+        self.staged_code
+            .get(&addr)
+            .cloned()
+            .unwrap_or_else(|| self.base.code(addr).to_vec())
     }
 
     fn read_storage(&mut self, addr: Address, slot: SlotKey) -> Word {
         self.trace.accounts_read.insert(addr);
         self.trace.storage_reads.insert((addr, slot));
-        if let Some(&v) = self.staged_storage.get(&(addr, slot)) {
-            v
-        } else {
-            self.base.storage(addr, slot)
-        }
+        self.staged_storage
+            .get(&(addr, slot))
+            .copied()
+            .unwrap_or_else(|| self.base.storage(addr, slot))
     }
 
     fn write_balance(&mut self, addr: Address, val: Word) {
@@ -187,9 +331,7 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
         self.staged_storage.insert((addr, slot), val);
     }
 
-    /// Finalize staged writes into `trace.*_writes`, recording only genuine mutations
-    /// relative to `base` (matching EIP-7928 post-tx state diff semantics).
-    fn into_trace(mut self) -> TxAccessTrace {
+    fn into_trace_and_logs(mut self) -> (TxAccessTrace, Vec<Log>) {
         for (addr, val) in self.staged_balances {
             if val != self.base.balance(addr) {
                 self.trace.balance_writes.insert(addr, val);
@@ -210,120 +352,194 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
                 self.trace.storage_writes.insert((addr, slot), val);
             }
         }
-        self.trace
+        (self.trace, self.logs)
     }
 }
 
-fn address_to_word(addr: Address) -> Word {
-    let mut buf = [0u8; 16];
-    buf.copy_from_slice(&addr.0[4..20]);
-    u128::from_be_bytes(buf)
-}
-
-fn read_calldata_u64_word(data: &[u8], offset: usize) -> Word {
-    let mut buf = [0u8; 8];
-    for i in 0..8 {
-        if offset + i < data.len() {
-            buf[i] = data[offset + i];
+/// Pre-compute valid `JUMPDEST` offsets, skipping immediate bytes of `PUSH1..PUSH32`.
+fn analyze_jumpdests(code: &[u8]) -> Vec<bool> {
+    let mut valid = vec![false; code.len()];
+    let mut i = 0;
+    while i < code.len() {
+        let op = code[i];
+        if op == op::JUMPDEST {
+            valid[i] = true;
+            i += 1;
+        } else if (op::PUSH1..=op::PUSH32).contains(&op) {
+            let push_bytes = (op - op::PUSH1 + 1) as usize;
+            i += 1 + push_bytes;
+        } else {
+            i += 1;
         }
     }
-    u64::from_be_bytes(buf) as Word
+    valid
+}
+
+/// Quadratic EVM memory expansion cost helper.
+fn memory_cost_words(words: u64) -> u64 {
+    words
+        .saturating_mul(3)
+        .saturating_add(words.saturating_mul(words) / 512)
+}
+
+fn ensure_memory(mem: &mut Vec<u8>, offset: usize, size: usize) -> Option<u64> {
+    if size == 0 {
+        return Some(0);
+    }
+    let end = offset.checked_add(size)?;
+    // Cap per-call memory at 4 MiB to keep fuzz/hostile tests safe.
+    if end > 4 * 1024 * 1024 {
+        return None;
+    }
+    let old_words = (mem.len() as u64).div_ceil(32);
+    let new_words = (end as u64).div_ceil(32);
+    if new_words > old_words {
+        let cost = memory_cost_words(new_words).saturating_sub(memory_cost_words(old_words));
+        mem.resize((new_words as usize) * 32, 0);
+        Some(cost)
+    } else {
+        Some(0)
+    }
+}
+
+struct CallFrame<'a> {
+    address: Address,
+    caller: Address,
+    origin: Address,
+    value: Word,
+    calldata: &'a [u8],
+    code: Vec<u8>,
+    gas_limit: u64,
+    is_static: bool,
+    depth: usize,
+}
+
+struct FrameResult {
+    success: bool,
+    gas_used: u64,
+    return_data: Vec<u8>,
+    revert_reason: Option<String>,
 }
 
 /// Execute a single Ethereum transaction deterministically against any `StateReader`.
+///
+/// Returns `Err(InvalidTransactionError)` if intrinsic transaction validation fails
+/// (nonce mismatch, `gas_price < base_fee`, `gas_limit < intrinsic_gas`, or insufficient
+/// balance). Runtime failures (`REVERT`, OOG, invalid opcode/jump) return `Ok` with
+/// `receipt.success == false`, preserving nonce increment and gas payment.
 pub fn execute_tx<S: StateReader>(
     state: &S,
     env: &BlockEnv,
     tx: &Transaction,
     tx_index: BlockAccessIndex,
-) -> TxExecutionOutcome {
+) -> Result<TxExecutionOutcome, InvalidTransactionError> {
     let mut overlay = TxOverlay::new(state);
+    overlay.warm_accounts.insert(tx.sender);
+    overlay.warm_accounts.insert(env.coinbase);
+    if let Some(target) = tx.to {
+        overlay.warm_accounts.insert(target);
+    }
 
     let sender_nonce = overlay.read_nonce(tx.sender);
-    let sender_balance = overlay.read_balance(tx.sender);
-
     if tx.nonce != sender_nonce {
-        return TxExecutionOutcome {
-            receipt: TxReceipt {
-                tx_index,
-                success: false,
-                gas_used: 0,
-                return_data: Vec::new(),
-                revert_reason: Some(format!(
-                    "nonce mismatch: expected {}, got {}",
-                    sender_nonce, tx.nonce
-                )),
-            },
-            trace: overlay.into_trace(),
-        };
+        return Err(InvalidTransactionError::NonceMismatch {
+            tx_index,
+            expected: sender_nonce,
+            got: tx.nonce,
+        });
     }
 
-    if tx.gas_limit < INTRINSIC_GAS {
-        return TxExecutionOutcome {
-            receipt: TxReceipt {
-                tx_index,
-                success: false,
-                gas_used: 0,
-                return_data: Vec::new(),
-                revert_reason: Some("intrinsic gas exceeds gas_limit".to_string()),
-            },
-            trace: overlay.into_trace(),
-        };
+    if tx.gas_price < env.base_fee {
+        return Err(InvalidTransactionError::GasPriceBelowBaseFee {
+            tx_index,
+            gas_price: tx.gas_price,
+            base_fee: env.base_fee,
+        });
     }
 
-    let effective_gas_price = tx.gas_price.max(env.base_fee);
-    let max_fee = (tx.gas_limit as Word).saturating_mul(effective_gas_price);
-    let upfront_cost = max_fee.saturating_add(tx.value);
+    let req_intrinsic = intrinsic_gas(tx);
+    if tx.gas_limit < req_intrinsic {
+        return Err(InvalidTransactionError::IntrinsicGasTooHigh {
+            tx_index,
+            intrinsic_gas: req_intrinsic,
+            gas_limit: tx.gas_limit,
+        });
+    }
 
+    let max_fee = U256::from_u64(tx.gas_limit)
+        .checked_mul(tx.gas_price)
+        .ok_or(InvalidTransactionError::UpfrontCostOverflow { tx_index })?;
+    let upfront_cost = max_fee
+        .checked_add(tx.value)
+        .ok_or(InvalidTransactionError::UpfrontCostOverflow { tx_index })?;
+
+    let sender_balance = overlay.read_balance(tx.sender);
     if sender_balance < upfront_cost {
-        return TxExecutionOutcome {
-            receipt: TxReceipt {
-                tx_index,
-                success: false,
-                gas_used: 0,
-                return_data: Vec::new(),
-                revert_reason: Some("insufficient balance for gas + value".to_string()),
-            },
-            trace: overlay.into_trace(),
-        };
+        return Err(InvalidTransactionError::InsufficientBalance {
+            tx_index,
+            balance: sender_balance,
+            required: upfront_cost,
+        });
     }
 
-    // Deduct upfront gas & increment sender nonce.
+    // Deduct upfront gas & increment sender nonce (never reverted on runtime failure).
     overlay.write_nonce(tx.sender, sender_nonce + 1);
     overlay.write_balance(tx.sender, sender_balance - max_fee);
 
-    // Snapshot state after upfront fee + nonce so a REVERT rolls back value & storage
-    // while keeping gas deduction and nonce increment.
-    let pre_call_balances = overlay.staged_balances.clone();
-    let pre_call_storage = overlay.staged_storage.clone();
-    let pre_call_code = overlay.staged_code.clone();
-
-    let mut gas_used = INTRINSIC_GAS;
+    let pre_call_snap = overlay.snapshot();
+    let mut gas_used = req_intrinsic;
+    let exec_budget = tx.gas_limit - req_intrinsic;
     let mut success = true;
     let mut return_data = Vec::new();
     let mut revert_reason = None;
 
     match tx.to {
         None => {
-            // Contract deployment: treat `tx.data` as runtime bytecode.
+            // Contract creation: execute `tx.data` as initcode; deploy returned bytes as runtime code.
             let deployed = create_address(tx.sender, sender_nonce);
-            let deploy_gas = (tx.data.len() as u64).saturating_mul(200);
-            if gas_used + deploy_gas > tx.gas_limit {
-                gas_used = tx.gas_limit;
-                success = false;
-                revert_reason = Some("out of gas during contract creation".to_string());
+            overlay.warm_accounts.insert(deployed);
+
+            let sb = overlay.read_balance(tx.sender);
+            overlay.write_balance(tx.sender, sb - tx.value);
+            let db = overlay.read_balance(deployed);
+            overlay.write_balance(deployed, db.saturating_add(tx.value));
+            overlay.write_nonce(deployed, 1);
+
+            let frame_res = run_frame(
+                CallFrame {
+                    address: deployed,
+                    caller: tx.sender,
+                    origin: tx.sender,
+                    value: tx.value,
+                    calldata: &[],
+                    code: tx.data.clone(),
+                    gas_limit: exec_budget,
+                    is_static: false,
+                    depth: 0,
+                },
+                env,
+                tx.gas_price,
+                &mut overlay,
+            );
+            gas_used = gas_used.saturating_add(frame_res.gas_used);
+            if frame_res.success {
+                let code_deposit_gas = (frame_res.return_data.len() as u64).saturating_mul(200);
+                if gas_used.saturating_add(code_deposit_gas) > tx.gas_limit {
+                    gas_used = tx.gas_limit;
+                    success = false;
+                    revert_reason = Some("out of gas during contract code deposit".to_string());
+                } else {
+                    gas_used += code_deposit_gas;
+                    overlay.write_code(deployed, frame_res.return_data);
+                    return_data = deployed.0.to_vec();
+                }
             } else {
-                gas_used += deploy_gas;
-                let sb = overlay.read_balance(tx.sender);
-                overlay.write_balance(tx.sender, sb - tx.value);
-                let db = overlay.read_balance(deployed);
-                overlay.write_balance(deployed, db.saturating_add(tx.value));
-                overlay.write_code(deployed, tx.data.clone());
-                return_data = deployed.0.to_vec();
+                success = false;
+                return_data = frame_res.return_data;
+                revert_reason = frame_res.revert_reason;
             }
         }
         Some(target) => {
-            // Transfer value to target.
             let sb = overlay.read_balance(tx.sender);
             overlay.write_balance(tx.sender, sb - tx.value);
             let tb = overlay.read_balance(target);
@@ -331,82 +547,103 @@ pub fn execute_tx<S: StateReader>(
 
             let code = overlay.read_code(target);
             if !code.is_empty() {
-                let vm_res = run_bytecode(
-                    &code,
-                    target,
-                    tx,
+                let frame_res = run_frame(
+                    CallFrame {
+                        address: target,
+                        caller: tx.sender,
+                        origin: tx.sender,
+                        value: tx.value,
+                        calldata: &tx.data,
+                        code,
+                        gas_limit: exec_budget,
+                        is_static: false,
+                        depth: 0,
+                    },
+                    env,
+                    tx.gas_price,
                     &mut overlay,
-                    tx.gas_limit - gas_used,
                 );
-                gas_used += vm_res.gas_used;
-                success = vm_res.success;
-                return_data = vm_res.return_data;
-                revert_reason = vm_res.revert_reason;
+                gas_used = gas_used.saturating_add(frame_res.gas_used);
+                success = frame_res.success;
+                return_data = frame_res.return_data;
+                revert_reason = frame_res.revert_reason;
             }
         }
     }
 
     if !success {
-        // Roll back contract mutations on revert, preserving read accesses, nonce, and gas.
-        overlay.staged_balances = pre_call_balances;
-        overlay.staged_storage = pre_call_storage;
-        overlay.staged_code = pre_call_code;
+        overlay.revert_to(pre_call_snap);
     }
 
-    // Refund unused gas to sender and credit priority fee to coinbase.
+    // Refund unused gas to sender & pay priority fee (tip above base_fee) to coinbase.
     let unused_gas = tx.gas_limit.saturating_sub(gas_used);
-    let refund = (unused_gas as Word).saturating_mul(effective_gas_price);
+    let refund = U256::from_u64(unused_gas).saturating_mul(tx.gas_price);
     let sender_post = overlay.read_balance(tx.sender);
     overlay.write_balance(tx.sender, sender_post.saturating_add(refund));
 
-    let priority_fee = effective_gas_price.saturating_sub(env.base_fee);
-    let coinbase_tip = (gas_used as Word).saturating_mul(priority_fee);
-    if coinbase_tip > 0 {
+    let priority_fee = tx.gas_price.saturating_sub(env.base_fee);
+    let coinbase_tip = U256::from_u64(gas_used).saturating_mul(priority_fee);
+    if !coinbase_tip.is_zero() {
         let cb = overlay.read_balance(env.coinbase);
         overlay.write_balance(env.coinbase, cb.saturating_add(coinbase_tip));
     }
 
-    TxExecutionOutcome {
+    let (trace, logs) = overlay.into_trace_and_logs();
+    Ok(TxExecutionOutcome {
         receipt: TxReceipt {
             tx_index,
             success,
             gas_used,
             return_data,
+            logs,
             revert_reason,
         },
-        trace: overlay.into_trace(),
-    }
+        trace,
+    })
 }
 
-struct VmResult {
-    success: bool,
-    gas_used: u64,
-    return_data: Vec<u8>,
-    revert_reason: Option<String>,
-}
-
-fn run_bytecode<S: StateReader>(
-    code: &[u8],
-    contract: Address,
-    tx: &Transaction,
+fn run_frame<S: StateReader>(
+    frame: CallFrame<'_>,
+    env: &BlockEnv,
+    gas_price: Word,
     overlay: &mut TxOverlay<'_, S>,
-    gas_budget: u64,
-) -> VmResult {
-    let mut stack: Vec<Word> = Vec::with_capacity(32);
+) -> FrameResult {
+    let jumpdests = analyze_jumpdests(&frame.code);
+    let mut stack: Vec<U256> = Vec::with_capacity(64);
+    let mut memory: Vec<u8> = Vec::new();
+    let mut last_returndata: Vec<u8> = Vec::new();
     let mut pc: usize = 0;
     let mut gas_used: u64 = 0;
 
+    macro_rules! fail_oog {
+        () => {
+            return FrameResult {
+                success: false,
+                gas_used: frame.gas_limit,
+                return_data: Vec::new(),
+                revert_reason: Some("out of gas".to_string()),
+            }
+        };
+    }
+
     macro_rules! charge {
         ($cost:expr) => {
-            if gas_used.saturating_add($cost) > gas_budget {
-                return VmResult {
-                    success: false,
-                    gas_used: gas_budget,
-                    return_data: Vec::new(),
-                    revert_reason: Some("out of gas".to_string()),
-                };
+            let c: u64 = $cost;
+            if gas_used.saturating_add(c) > frame.gas_limit {
+                fail_oog!();
             }
-            gas_used += $cost;
+            gas_used += c;
+        };
+    }
+
+    macro_rules! fail_err {
+        ($msg:expr) => {
+            return FrameResult {
+                success: false,
+                gas_used: frame.gas_limit,
+                return_data: Vec::new(),
+                revert_reason: Some($msg.to_string()),
+            }
         };
     }
 
@@ -414,25 +651,39 @@ fn run_bytecode<S: StateReader>(
         () => {
             match stack.pop() {
                 Some(v) => v,
-                None => {
-                    return VmResult {
-                        success: false,
-                        gas_used,
-                        return_data: Vec::new(),
-                        revert_reason: Some("stack underflow".to_string()),
-                    }
-                }
+                None => fail_err!("stack underflow"),
             }
         };
     }
 
-    while pc < code.len() {
-        let opcode = code[pc];
+    macro_rules! push {
+        ($val:expr) => {
+            if stack.len() >= MAX_STACK_DEPTH {
+                fail_err!("stack overflow");
+            }
+            stack.push($val);
+        };
+    }
+
+    macro_rules! mem_expand {
+        ($off:expr, $len:expr) => {
+            match ensure_memory(&mut memory, $off, $len) {
+                Some(cost) => {
+                    charge!(cost);
+                }
+                None => fail_oog!(),
+            }
+        };
+    }
+
+    while pc < frame.code.len() {
+        let cur_pc = pc;
+        let opcode = frame.code[pc];
         pc += 1;
 
         match opcode {
             op::STOP => {
-                return VmResult {
+                return FrameResult {
                     success: true,
                     gas_used,
                     return_data: Vec::new(),
@@ -440,200 +691,670 @@ fn run_bytecode<S: StateReader>(
                 };
             }
             op::ADD => {
-                charge!(STEP_GAS);
+                charge!(3);
                 let a = pop!();
                 let b = pop!();
-                stack.push(a.wrapping_add(b));
-            }
-            op::SUB => {
-                charge!(STEP_GAS);
-                let a = pop!();
-                let b = pop!();
-                stack.push(a.wrapping_sub(b));
+                push!(a.wrapping_add(b));
             }
             op::MUL => {
-                charge!(STEP_GAS);
+                charge!(5);
                 let a = pop!();
                 let b = pop!();
-                stack.push(a.wrapping_mul(b));
+                push!(a.wrapping_mul(b));
+            }
+            op::SUB => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(a.wrapping_sub(b));
             }
             op::DIV => {
-                charge!(STEP_GAS);
+                charge!(5);
                 let a = pop!();
                 let b = pop!();
-                stack.push(if b == 0 { 0 } else { a / b });
+                push!(a.wrapping_div(b));
+            }
+            op::SDIV => {
+                charge!(5);
+                let a = pop!();
+                let b = pop!();
+                push!(a.sdiv(b));
+            }
+            op::MOD => {
+                charge!(5);
+                let a = pop!();
+                let b = pop!();
+                push!(a.wrapping_rem(b));
+            }
+            op::SMOD => {
+                charge!(5);
+                let a = pop!();
+                let b = pop!();
+                push!(a.smod(b));
+            }
+            op::ADDMOD => {
+                charge!(8);
+                let a = pop!();
+                let b = pop!();
+                let n = pop!();
+                push!(a.addmod(b, n));
+            }
+            op::MULMOD => {
+                charge!(8);
+                let a = pop!();
+                let b = pop!();
+                let n = pop!();
+                push!(a.mulmod(b, n));
+            }
+            op::EXP => {
+                let base = pop!();
+                let exp = pop!();
+                let exp_bytes = exp.to_be_minimal().len() as u64;
+                charge!(10u64.saturating_add(50u64.saturating_mul(exp_bytes)));
+                push!(base.wrapping_pow(exp));
+            }
+            op::SIGNEXTEND => {
+                charge!(5);
+                let k = pop!();
+                let x = pop!();
+                push!(U256::signextend(k, x));
             }
             op::LT => {
-                charge!(STEP_GAS);
+                charge!(3);
                 let a = pop!();
                 let b = pop!();
-                stack.push(u128::from(a < b));
+                push!(U256::from_u64(u64::from(a < b)));
             }
             op::GT => {
-                charge!(STEP_GAS);
+                charge!(3);
                 let a = pop!();
                 let b = pop!();
-                stack.push(u128::from(a > b));
+                push!(U256::from_u64(u64::from(a > b)));
+            }
+            op::SLT => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(U256::from_u64(u64::from(a.slt(b))));
+            }
+            op::SGT => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(U256::from_u64(u64::from(a.sgt(b))));
             }
             op::EQ => {
-                charge!(STEP_GAS);
+                charge!(3);
                 let a = pop!();
                 let b = pop!();
-                stack.push(u128::from(a == b));
+                push!(U256::from_u64(u64::from(a == b)));
             }
             op::ISZERO => {
-                charge!(STEP_GAS);
+                charge!(3);
                 let a = pop!();
-                stack.push(u128::from(a == 0));
+                push!(U256::from_u64(u64::from(a.is_zero())));
+            }
+            op::AND => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(a & b);
+            }
+            op::OR => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(a | b);
+            }
+            op::XOR => {
+                charge!(3);
+                let a = pop!();
+                let b = pop!();
+                push!(a ^ b);
+            }
+            op::NOT => {
+                charge!(3);
+                let a = pop!();
+                push!(!a);
+            }
+            op::BYTE => {
+                charge!(3);
+                let i = pop!();
+                let x = pop!();
+                push!(U256::evm_byte(i, x));
+            }
+            op::SHL => {
+                charge!(3);
+                let shift = pop!();
+                let val = pop!();
+                push!(if shift >= U256::from_u64(256) {
+                    U256::ZERO
+                } else {
+                    val.shl_bits(shift.as_usize())
+                });
+            }
+            op::SHR => {
+                charge!(3);
+                let shift = pop!();
+                let val = pop!();
+                push!(if shift >= U256::from_u64(256) {
+                    U256::ZERO
+                } else {
+                    val.shr_bits(shift.as_usize())
+                });
+            }
+            op::SAR => {
+                charge!(3);
+                let shift = pop!();
+                let val = pop!();
+                push!(if shift >= U256::from_u64(256) {
+                    val.sar_bits(256)
+                } else {
+                    val.sar_bits(shift.as_usize())
+                });
+            }
+            op::KECCAK256 => {
+                let offset = pop!();
+                let size = pop!();
+                if !offset.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (off, len) = (offset.as_usize(), size.as_usize());
+                let words = (len as u64).div_ceil(32);
+                charge!(30u64.saturating_add(6u64.saturating_mul(words)));
+                mem_expand!(off, len);
+                let h = keccak256(&memory[off..off + len]);
+                push!(U256::from_be_bytes(h.0));
+            }
+            op::ADDRESS => {
+                charge!(2);
+                push!(frame.address.to_u256());
+            }
+            op::BALANCE => {
+                let addr = Address::from_u256(pop!());
+                let cost = overlay.warm_account_cost(addr);
+                charge!(cost);
+                push!(overlay.read_balance(addr));
+            }
+            op::ORIGIN => {
+                charge!(2);
+                push!(frame.origin.to_u256());
             }
             op::CALLER => {
-                charge!(STEP_GAS);
-                stack.push(address_to_word(tx.sender));
+                charge!(2);
+                push!(frame.caller.to_u256());
             }
             op::CALLVALUE => {
-                charge!(STEP_GAS);
-                stack.push(tx.value);
+                charge!(2);
+                push!(frame.value);
             }
             op::CALLDATALOAD => {
-                charge!(STEP_GAS);
-                let offset = pop!() as usize;
-                stack.push(read_calldata_u64_word(&tx.data, offset));
+                charge!(3);
+                let off_u = pop!();
+                let mut word = [0u8; 32];
+                if off_u.fits_usize() {
+                    let off = off_u.as_usize();
+                    for i in 0..32 {
+                        if let Some(&b) = frame.calldata.get(off.saturating_add(i)) {
+                            word[i] = b;
+                        }
+                    }
+                }
+                push!(U256::from_be_bytes(word));
+            }
+            op::CALLDATASIZE => {
+                charge!(2);
+                push!(U256::from_u64(frame.calldata.len() as u64));
+            }
+            op::CALLDATACOPY => {
+                let dest = pop!();
+                let src = pop!();
+                let size = pop!();
+                if !dest.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (d, len) = (dest.as_usize(), size.as_usize());
+                charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
+                mem_expand!(d, len);
+                let s = if src.fits_usize() {
+                    src.as_usize()
+                } else {
+                    usize::MAX
+                };
+                for i in 0..len {
+                    memory[d + i] = frame.calldata.get(s.saturating_add(i)).copied().unwrap_or(0);
+                }
+            }
+            op::CODESIZE => {
+                charge!(2);
+                push!(U256::from_u64(frame.code.len() as u64));
+            }
+            op::CODECOPY => {
+                let dest = pop!();
+                let src = pop!();
+                let size = pop!();
+                if !dest.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (d, len) = (dest.as_usize(), size.as_usize());
+                charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
+                mem_expand!(d, len);
+                let s = if src.fits_usize() {
+                    src.as_usize()
+                } else {
+                    usize::MAX
+                };
+                for i in 0..len {
+                    memory[d + i] = frame.code.get(s.saturating_add(i)).copied().unwrap_or(0);
+                }
+            }
+            op::GASPRICE => {
+                charge!(2);
+                push!(gas_price);
+            }
+            op::EXTCODESIZE => {
+                let addr = Address::from_u256(pop!());
+                let cost = overlay.warm_account_cost(addr);
+                charge!(cost);
+                let c = overlay.read_code(addr);
+                push!(U256::from_u64(c.len() as u64));
+            }
+            op::RETURNDATASIZE => {
+                charge!(2);
+                push!(U256::from_u64(last_returndata.len() as u64));
+            }
+            op::RETURNDATACOPY => {
+                let dest = pop!();
+                let src = pop!();
+                let size = pop!();
+                if !dest.fits_usize() || !src.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (d, s, len) = (dest.as_usize(), src.as_usize(), size.as_usize());
+                if s.saturating_add(len) > last_returndata.len() {
+                    fail_err!("returndatacopy out of bounds");
+                }
+                charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
+                mem_expand!(d, len);
+                memory[d..d + len].copy_from_slice(&last_returndata[s..s + len]);
+            }
+            op::EXTCODEHASH => {
+                let addr = Address::from_u256(pop!());
+                let cost = overlay.warm_account_cost(addr);
+                charge!(cost);
+                let c = overlay.read_code(addr);
+                let hash = if c.is_empty()
+                    && overlay.read_balance(addr).is_zero()
+                    && overlay.read_nonce(addr) == 0
+                {
+                    Hash256::ZERO
+                } else {
+                    keccak256(&c)
+                };
+                push!(U256::from_be_bytes(hash.0));
+            }
+            op::COINBASE => {
+                charge!(2);
+                push!(env.coinbase.to_u256());
+            }
+            op::TIMESTAMP => {
+                charge!(2);
+                push!(U256::from_u64(env.timestamp));
+            }
+            op::NUMBER => {
+                charge!(2);
+                push!(U256::from_u64(env.number));
+            }
+            op::GASLIMIT => {
+                charge!(2);
+                push!(U256::from_u64(env.gas_limit));
+            }
+            op::CHAINID => {
+                charge!(2);
+                push!(U256::from_u64(env.chain_id));
+            }
+            op::SELFBALANCE => {
+                charge!(5);
+                push!(overlay.read_balance(frame.address));
+            }
+            op::BASEFEE => {
+                charge!(2);
+                push!(env.base_fee);
             }
             op::POP => {
-                charge!(STEP_GAS);
+                charge!(2);
                 let _ = pop!();
             }
+            op::MLOAD => {
+                charge!(3);
+                let offset = pop!();
+                if !offset.fits_usize() {
+                    fail_oog!();
+                }
+                let off = offset.as_usize();
+                mem_expand!(off, 32);
+                let mut buf = [0u8; 32];
+                buf.copy_from_slice(&memory[off..off + 32]);
+                push!(U256::from_be_bytes(buf));
+            }
+            op::MSTORE => {
+                charge!(3);
+                let offset = pop!();
+                let val = pop!();
+                if !offset.fits_usize() {
+                    fail_oog!();
+                }
+                let off = offset.as_usize();
+                mem_expand!(off, 32);
+                memory[off..off + 32].copy_from_slice(&val.to_be_bytes());
+            }
+            op::MSTORE8 => {
+                charge!(3);
+                let offset = pop!();
+                let val = pop!();
+                if !offset.fits_usize() {
+                    fail_oog!();
+                }
+                let off = offset.as_usize();
+                mem_expand!(off, 1);
+                memory[off] = (val.as_u64() & 0xff) as u8;
+            }
             op::SLOAD => {
-                charge!(SLOAD_GAS);
-                let slot_num = pop!() as u64;
-                let val = overlay.read_storage(contract, SlotKey::from_u64(slot_num));
-                stack.push(val);
+                let slot = SlotKey::from_u256(pop!());
+                let cost = overlay.warm_slot_cost(frame.address, slot);
+                charge!(cost);
+                push!(overlay.read_storage(frame.address, slot));
             }
             op::SSTORE => {
-                charge!(SSTORE_GAS);
-                let slot_num = pop!() as u64;
+                if frame.is_static {
+                    fail_err!("state modification in static call");
+                }
+                let slot = SlotKey::from_u256(pop!());
+                let new_val = pop!();
+                let cur_val = overlay.read_storage(frame.address, slot);
+                let cold_extra = if overlay.warm_slots.insert((frame.address, slot)) {
+                    COLD_SLOAD_GAS
+                } else {
+                    0
+                };
+                let base_cost = if cur_val == new_val {
+                    WARM_STORAGE_READ_GAS
+                } else if cur_val.is_zero() {
+                    SSTORE_SET_GAS
+                } else {
+                    SSTORE_RESET_GAS
+                };
+                charge!(base_cost.saturating_add(cold_extra));
+                overlay.write_storage(frame.address, slot, new_val);
+            }
+            op::TLOAD => {
+                charge!(100);
+                let slot = SlotKey::from_u256(pop!());
+                let val = overlay
+                    .transient_storage
+                    .get(&(frame.address, slot))
+                    .copied()
+                    .unwrap_or(U256::ZERO);
+                push!(val);
+            }
+            op::TSTORE => {
+                if frame.is_static {
+                    fail_err!("transient storage write in static call");
+                }
+                charge!(100);
+                let slot = SlotKey::from_u256(pop!());
                 let val = pop!();
-                overlay.write_storage(contract, SlotKey::from_u64(slot_num), val);
+                overlay.transient_storage.insert((frame.address, slot), val);
             }
             op::JUMP => {
-                charge!(STEP_GAS);
-                let dest = pop!() as usize;
-                if code.get(dest) != Some(&op::JUMPDEST) {
-                    return VmResult {
-                        success: false,
-                        gas_used,
-                        return_data: Vec::new(),
-                        revert_reason: Some(format!("invalid jump destination {}", dest)),
-                    };
+                charge!(8);
+                let dest = pop!();
+                if !dest.fits_usize() || !jumpdests.get(dest.as_usize()).copied().unwrap_or(false) {
+                    fail_err!("invalid jump destination");
                 }
-                pc = dest;
+                pc = dest.as_usize();
             }
             op::JUMPI => {
-                charge!(STEP_GAS);
-                let dest = pop!() as usize;
+                charge!(10);
+                let dest = pop!();
                 let cond = pop!();
-                if cond != 0 {
-                    if code.get(dest) != Some(&op::JUMPDEST) {
-                        return VmResult {
-                            success: false,
-                            gas_used,
-                            return_data: Vec::new(),
-                            revert_reason: Some(format!("invalid jumpi destination {}", dest)),
-                        };
+                if !cond.is_zero() {
+                    if !dest.fits_usize()
+                        || !jumpdests.get(dest.as_usize()).copied().unwrap_or(false)
+                    {
+                        fail_err!("invalid jumpi destination");
                     }
-                    pc = dest;
+                    pc = dest.as_usize();
                 }
+            }
+            op::PC => {
+                charge!(2);
+                push!(U256::from_u64(cur_pc as u64));
+            }
+            op::MSIZE => {
+                charge!(2);
+                push!(U256::from_u64(memory.len() as u64));
+            }
+            op::GAS => {
+                charge!(2);
+                push!(U256::from_u64(frame.gas_limit.saturating_sub(gas_used)));
             }
             op::JUMPDEST => {
                 charge!(1);
             }
-            op::PUSH1 => {
-                charge!(STEP_GAS);
-                let val = *code.get(pc).unwrap_or(&0) as Word;
-                pc += 1;
-                stack.push(val);
+            op::PUSH0 => {
+                charge!(2);
+                push!(U256::ZERO);
             }
-            op::PUSH8 => {
-                charge!(STEP_GAS);
-                let mut buf = [0u8; 8];
-                for i in 0..8 {
-                    buf[i] = *code.get(pc + i).unwrap_or(&0);
+            op::PUSH1..=op::PUSH32 => {
+                charge!(3);
+                let n = (opcode - op::PUSH1 + 1) as usize;
+                let mut buf = [0u8; 32];
+                for i in 0..n {
+                    buf[32 - n + i] = frame.code.get(pc + i).copied().unwrap_or(0);
                 }
-                pc += 8;
-                stack.push(u64::from_be_bytes(buf) as Word);
+                pc = pc.saturating_add(n);
+                push!(U256::from_be_bytes(buf));
             }
-            op::DUP1 => {
-                charge!(STEP_GAS);
-                let v = match stack.last() {
-                    Some(&v) => v,
-                    None => {
-                        return VmResult {
-                            success: false,
-                            gas_used,
-                            return_data: Vec::new(),
-                            revert_reason: Some("stack underflow on DUP1".to_string()),
-                        }
-                    }
-                };
-                stack.push(v);
-            }
-            op::DUP2 => {
-                charge!(STEP_GAS);
-                if stack.len() < 2 {
-                    return VmResult {
-                        success: false,
-                        gas_used,
-                        return_data: Vec::new(),
-                        revert_reason: Some("stack underflow on DUP2".to_string()),
-                    };
+            op::DUP1..=op::DUP16 => {
+                charge!(3);
+                let n = (opcode - op::DUP1 + 1) as usize;
+                if stack.len() < n {
+                    fail_err!("stack underflow on DUP");
                 }
-                let v = stack[stack.len() - 2];
-                stack.push(v);
+                let v = stack[stack.len() - n];
+                push!(v);
             }
-            op::SWAP1 => {
-                charge!(STEP_GAS);
+            op::SWAP1..=op::SWAP16 => {
+                charge!(3);
+                let n = (opcode - op::SWAP1 + 1) as usize;
                 let len = stack.len();
-                if len < 2 {
-                    return VmResult {
-                        success: false,
-                        gas_used,
-                        return_data: Vec::new(),
-                        revert_reason: Some("stack underflow on SWAP1".to_string()),
-                    };
+                if len <= n {
+                    fail_err!("stack underflow on SWAP");
                 }
-                stack.swap(len - 1, len - 2);
+                stack.swap(len - 1, len - 1 - n);
             }
-            op::RETURN_TOP => {
-                charge!(STEP_GAS);
-                let val = pop!();
-                return VmResult {
+            op::LOG0..=op::LOG4 => {
+                if frame.is_static {
+                    fail_err!("log emitted in static call");
+                }
+                let topic_count = (opcode - op::LOG0) as usize;
+                let offset = pop!();
+                let size = pop!();
+                let mut topics = Vec::with_capacity(topic_count);
+                for _ in 0..topic_count {
+                    topics.push(Hash256(pop!().to_be_bytes()));
+                }
+                if !offset.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (off, len) = (offset.as_usize(), size.as_usize());
+                charge!(
+                    375u64
+                        .saturating_add(375u64.saturating_mul(topic_count as u64))
+                        .saturating_add(8u64.saturating_mul(len as u64))
+                );
+                mem_expand!(off, len);
+                overlay.logs.push(Log {
+                    address: frame.address,
+                    topics,
+                    data: memory[off..off + len].to_vec(),
+                });
+            }
+            op::CALL | op::DELEGATECALL | op::STATICCALL => {
+                let req_gas = pop!();
+                let target = Address::from_u256(pop!());
+                let call_value = if opcode == op::CALL {
+                    pop!()
+                } else {
+                    U256::ZERO
+                };
+                let args_off = pop!();
+                let args_size = pop!();
+                let ret_off = pop!();
+                let ret_size = pop!();
+
+                if opcode == op::CALL && frame.is_static && !call_value.is_zero() {
+                    fail_err!("value transfer in static call");
+                }
+                if !args_off.fits_usize()
+                    || !args_size.fits_usize()
+                    || !ret_off.fits_usize()
+                    || !ret_size.fits_usize()
+                {
+                    fail_oog!();
+                }
+                let (ao, al, ro, rl) = (
+                    args_off.as_usize(),
+                    args_size.as_usize(),
+                    ret_off.as_usize(),
+                    ret_size.as_usize(),
+                );
+                let access_cost = overlay.warm_account_cost(target);
+                charge!(access_cost);
+                mem_expand!(ao, al);
+                mem_expand!(ro, rl);
+
+                let remaining = frame.gas_limit.saturating_sub(gas_used);
+                // EIP-150 63/64 rule
+                let max_forward = remaining - remaining / 64;
+                let sub_gas = if req_gas.fits_u64() {
+                    req_gas.as_u64().min(max_forward)
+                } else {
+                    max_forward
+                };
+
+                if frame.depth >= MAX_CALL_DEPTH {
+                    last_returndata.clear();
+                    push!(U256::ZERO);
+                    continue;
+                }
+
+                let sub_args = memory[ao..ao + al].to_vec();
+                let snap = overlay.snapshot();
+
+                if opcode == op::CALL && !call_value.is_zero() {
+                    let cur_bal = overlay.read_balance(frame.address);
+                    if cur_bal < call_value {
+                        last_returndata.clear();
+                        push!(U256::ZERO);
+                        continue;
+                    }
+                    overlay.write_balance(frame.address, cur_bal - call_value);
+                    let tb = overlay.read_balance(target);
+                    overlay.write_balance(target, tb.saturating_add(call_value));
+                }
+
+                let target_code = overlay.read_code(target);
+                let sub_res = if target_code.is_empty() {
+                    FrameResult {
+                        success: true,
+                        gas_used: 0,
+                        return_data: Vec::new(),
+                        revert_reason: None,
+                    }
+                } else {
+                    run_frame(
+                        CallFrame {
+                            address: if opcode == op::DELEGATECALL {
+                                frame.address
+                            } else {
+                                target
+                            },
+                            caller: if opcode == op::DELEGATECALL {
+                                frame.caller
+                            } else {
+                                frame.address
+                            },
+                            origin: frame.origin,
+                            value: if opcode == op::DELEGATECALL {
+                                frame.value
+                            } else {
+                                call_value
+                            },
+                            calldata: &sub_args,
+                            code: target_code,
+                            gas_limit: sub_gas,
+                            is_static: frame.is_static || opcode == op::STATICCALL,
+                            depth: frame.depth + 1,
+                        },
+                        env,
+                        gas_price,
+                        overlay,
+                    )
+                };
+
+                charge!(sub_res.gas_used);
+                if !sub_res.success {
+                    overlay.revert_to(snap);
+                }
+                let copy_len = rl.min(sub_res.return_data.len());
+                if copy_len > 0 {
+                    memory[ro..ro + copy_len].copy_from_slice(&sub_res.return_data[..copy_len]);
+                }
+                last_returndata = sub_res.return_data;
+                push!(U256::from_u64(u64::from(sub_res.success)));
+            }
+            op::RETURN => {
+                let offset = pop!();
+                let size = pop!();
+                if !offset.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (off, len) = (offset.as_usize(), size.as_usize());
+                mem_expand!(off, len);
+                return FrameResult {
                     success: true,
                     gas_used,
-                    return_data: val.to_be_bytes().to_vec(),
+                    return_data: memory[off..off + len].to_vec(),
                     revert_reason: None,
                 };
             }
             op::REVERT => {
-                charge!(STEP_GAS);
-                return VmResult {
+                let offset = pop!();
+                let size = pop!();
+                if !offset.fits_usize() || !size.fits_usize() {
+                    fail_oog!();
+                }
+                let (off, len) = (offset.as_usize(), size.as_usize());
+                mem_expand!(off, len);
+                return FrameResult {
                     success: false,
                     gas_used,
-                    return_data: Vec::new(),
+                    return_data: memory[off..off + len].to_vec(),
                     revert_reason: Some("execution reverted".to_string()),
                 };
             }
+            op::INVALID => {
+                fail_err!("invalid opcode (0xfe)");
+            }
             other => {
-                return VmResult {
-                    success: false,
-                    gas_used,
-                    return_data: Vec::new(),
-                    revert_reason: Some(format!("unknown opcode 0x{:02x}", other)),
-                };
+                fail_err!(format!("unknown opcode 0x{:02x}", other));
             }
         }
     }
 
-    VmResult {
+    FrameResult {
         success: true,
         gas_used,
         return_data: Vec::new(),
@@ -655,4 +1376,27 @@ pub fn apply_trace(state: &mut WorldState, trace: &TxAccessTrace) {
     for (&(addr, slot), &val) in &trace.storage_writes {
         state.set_storage(addr, slot, val);
     }
+}
+
+/// Helper: wrap runtime bytecode into minimal EVM initcode (`CODECOPY` + `RETURN`)
+/// so `CREATE` deploys `runtime_code` cleanly under standard Ethereum semantics.
+pub fn wrap_initcode(runtime_code: &[u8]) -> Vec<u8> {
+    assert!(runtime_code.len() <= 0xffff);
+    let len = runtime_code.len() as u16;
+    // Initcode header (12 bytes):
+    //   PUSH2 len (3) | DUP1 (1) | PUSH1 12 (2) | PUSH0 (1) | CODECOPY (1) | PUSH0 (1) | RETURN (1) -> 10 bytes!
+    let header_len: u8 = 10;
+    let mut init = Vec::with_capacity(header_len as usize + runtime_code.len());
+    init.push(op::PUSH1 + 1); // PUSH2
+    init.extend_from_slice(&len.to_be_bytes());
+    init.push(op::DUP1);
+    init.push(op::PUSH1);
+    init.push(header_len);
+    init.push(op::PUSH0);
+    init.push(op::CODECOPY);
+    init.push(op::PUSH0);
+    init.push(op::RETURN);
+    debug_assert_eq!(init.len(), header_len as usize);
+    init.extend_from_slice(runtime_code);
+    init
 }

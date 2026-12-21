@@ -5,12 +5,13 @@
 //!   - EIP-4788 Beacon Block Root contract (`0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`)
 //!   - EIP-2935 Parent Block Hash history contract (`0x0000F90827F1C53a10cb7A02335B175320002935`)
 //! - **Index `n + 1` (Post-Execution)**:
-//!   - EIP-4895 Beacon Chain Validator Withdrawals (crediting `amount_gwei * 1e9` wei)
+//!   - EIP-4895 Beacon Chain Validator Withdrawals (crediting `amount_gwei * 10^9` wei)
 
 use std::collections::BTreeMap;
 
 use crate::evm::StateReader;
 use crate::types::{Address, SlotKey, TxAccessTrace, Word};
+use crate::u256::U256;
 
 /// EIP-4788 Beacon Block Root system contract address.
 pub const BEACON_ROOTS_ADDRESS: Address = Address([
@@ -37,8 +38,8 @@ pub struct Withdrawal {
 }
 
 impl Withdrawal {
-    pub const fn amount_wei(&self) -> Word {
-        (self.amount_gwei as Word).saturating_mul(1_000_000_000)
+    pub fn amount_wei(&self) -> Word {
+        U256::from_u64(self.amount_gwei).saturating_mul(U256::from_u64(1_000_000_000))
     }
 }
 
@@ -52,9 +53,7 @@ pub struct SystemCallContext {
     pub withdrawals: Vec<Withdrawal>,
 }
 
-/// Execute EIP-7928 pre-execution system calls (`block_access_index = 0`):
-/// 1. EIP-4788 writes `timestamp` and `parent_beacon_block_root` into `BEACON_ROOTS_ADDRESS`.
-/// 2. EIP-2935 writes `parent_block_hash` into `HISTORY_STORAGE_ADDRESS`.
+/// Execute EIP-7928 pre-execution system calls (`block_access_index = 0`).
 pub fn execute_pre_execution_system_calls<S: StateReader>(
     state: &S,
     ctx: &SystemCallContext,
@@ -63,14 +62,19 @@ pub fn execute_pre_execution_system_calls<S: StateReader>(
 
     // EIP-4788 beacon root ring buffer update
     let ts_slot = SlotKey::from_u64(ctx.timestamp % HISTORY_BUFFER_LENGTH);
-    let root_slot = SlotKey::from_u64((ctx.timestamp % HISTORY_BUFFER_LENGTH) + HISTORY_BUFFER_LENGTH);
+    let root_slot =
+        SlotKey::from_u64((ctx.timestamp % HISTORY_BUFFER_LENGTH) + HISTORY_BUFFER_LENGTH);
+    let ts_word = U256::from_u64(ctx.timestamp);
+
     trace.accounts_read.insert(BEACON_ROOTS_ADDRESS);
     trace.storage_reads.insert((BEACON_ROOTS_ADDRESS, ts_slot));
-    trace.storage_reads.insert((BEACON_ROOTS_ADDRESS, root_slot));
-    if state.storage(BEACON_ROOTS_ADDRESS, ts_slot) != ctx.timestamp as Word {
+    trace
+        .storage_reads
+        .insert((BEACON_ROOTS_ADDRESS, root_slot));
+    if state.storage(BEACON_ROOTS_ADDRESS, ts_slot) != ts_word {
         trace
             .storage_writes
-            .insert((BEACON_ROOTS_ADDRESS, ts_slot), ctx.timestamp as Word);
+            .insert((BEACON_ROOTS_ADDRESS, ts_slot), ts_word);
     }
     if state.storage(BEACON_ROOTS_ADDRESS, root_slot) != ctx.parent_beacon_block_root {
         trace
@@ -93,8 +97,7 @@ pub fn execute_pre_execution_system_calls<S: StateReader>(
     trace
 }
 
-/// Execute EIP-7928 post-execution withdrawals (`block_access_index = n + 1`):
-/// Credits every EIP-4895 withdrawal (`amount_gwei * 1e9` wei) to its recipient account.
+/// Execute EIP-7928 post-execution withdrawals (`block_access_index = n + 1`).
 pub fn execute_post_execution_withdrawals<S: StateReader>(
     state: &S,
     withdrawals: &[Withdrawal],
