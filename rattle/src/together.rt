@@ -1,13 +1,29 @@
-//! Verified EIP-7928 parallel write-set validation in Rattle.
+//! Verified EIP-7928 parallel validation path in Rattle (`rattle/src/together.rt`).
 //!
-//! Once every transaction `t < n` passes `validate_slot_write` against a strictly
-//! sorted BAL, `proofs/src/Together.antt` (`par_outcome_eq_seq_outcome` and
-//! `par_final_state_eq_seq_final_state`) guarantees exact semantic equivalence
-//! to sequential block execution.
+//! Mirrors the machine-checked executable validation theorems in `proofs/src/Validation.antt`:
+//! - `is_strictly_sorted`: checks strict ascending `block_access_index` ordering
+//! - `validate_slot_write`: checks exact write soundness & completeness at `tx_index`
+//! - `validate_block_slot_writes`: validates an entire slot's BAL timeline against
+//!   observed per-tx writes (discharging `executable_validation_implies_equivalence`)
 
 #![targets("x86_64-linux")]
 
 use crate::accesses::{change_at, IndexedChange};
+
+/// Executable strict-ordering checker for an EIP-7928 change slice.
+#[total]
+pub fn is_strictly_sorted(changes: &[IndexedChange]) -> bool
+    ensures sound { (result ≡ true) ↔ specs.StrictlySorted changes.now }
+{
+    let mut i: usize = 1;
+    'sorted: while i < changes.len() {
+        if changes[i - 1].index >= changes[i].index {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Verify that the BAL entry at `tx_index` for a location matches the actual
 /// optional write produced by parallel execution of transaction `tx_index`.
@@ -27,4 +43,33 @@ pub fn validate_slot_write(
         (None, None) => true,
         _ => false,
     }
+}
+
+/// Validate a location's full BAL change list against the observed per-step write
+/// vector `observed[0..n]`: enforces BOTH strict ordering AND 1-to-1 write match
+/// (no missing writes, no forged values, no phantom writes within `0..n`).
+#[total]
+pub fn validate_block_slot_writes(
+    changes: &[IndexedChange],
+    observed: &[Option<u64>],
+) -> bool
+    ensures validates_all {
+        (result ≡ true)
+        → specs.StrictlySorted changes.now
+          × ((t : ℕ) → t < length observed.now
+              → specs.check_slot_write changes.now t (get_or observed.now t None) ≡ true)
+    }
+{
+    if !is_strictly_sorted(changes) {
+        return false;
+    }
+
+    let mut t: usize = 0;
+    'validate: while t < observed.len() {
+        if !validate_slot_write(changes, t as u64, observed[t]) {
+            return false;
+        }
+        t += 1;
+    }
+    true
 }

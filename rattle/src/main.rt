@@ -1,43 +1,51 @@
 //! Standalone verified x86-64 Linux ELF binary entrypoint for `parallel-rattle-evm`.
 //!
-//! Exercises the verified EIP-7928 primitives (`accesses::latest_preceding`,
-//! `plan::reconstruct_slot`, and `together::validate_slot_write`) and exits with
-//! status `0` once all checks pass.
+//! Exercises the complete verified EIP-7928 pipeline:
+//! - `together::is_strictly_sorted` (rejects unsorted BALs)
+//! - `accesses::latest_preceding` (O(log n) binary search)
+//! - `plan::reconstruct_slot` (pre-state reconstruction across indices 0..n+1)
+//! - `together::validate_block_slot_writes` (full write soundness & completeness check)
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
 use parallel_rattle_evm::accesses::{latest_preceding, IndexedChange};
 use parallel_rattle_evm::plan::reconstruct_slot;
-use parallel_rattle_evm::together::validate_slot_write;
+use parallel_rattle_evm::together::{is_strictly_sorted, validate_block_slot_writes};
 
 #[total]
 fn verify_sample_block() -> u8 {
-    // Strictly ordered EIP-7928 change list across indices 0 (pre-exec), 1, 4, and 9 (post-exec).
-    let changes: [IndexedChange; 4] = [
+    // Strictly ordered EIP-7928 change list across indices 0 (pre-exec), 1, and 3 (post-exec).
+    let changes: [IndexedChange; 3] = [
         IndexedChange { index: 0, value: 100 },
         IndexedChange { index: 1, value: 600 },
-        IndexedChange { index: 4, value: 900 },
-        IndexedChange { index: 9, value: 950 },
+        IndexedChange { index: 3, value: 950 },
+    ];
+    let unsorted: [IndexedChange; 2] = [
+        IndexedChange { index: 3, value: 950 },
+        IndexedChange { index: 1, value: 600 },
     ];
 
-    // Reconstruct pre-states before tx #1, tx #4, tx #6, and final state (index 10).
-    let pre_1 = reconstruct_slot(50, &changes, 1);
-    let pre_4 = reconstruct_slot(50, &changes, 4);
-    let pre_6 = reconstruct_slot(50, &changes, 6);
-    let post_final = reconstruct_slot(50, &changes, 10);
+    let observed_ok: [Option<u64>; 4] = [Some(100), Some(600), None, Some(950)];
+    let observed_forged: [Option<u64>; 4] = [Some(100), Some(601), None, Some(950)];
 
-    let ok_lookup = match latest_preceding(&changes, 4) {
+    // Reconstruct pre-states across indices 1, 2, 3, and final state (4).
+    let pre_1 = reconstruct_slot(50, &changes, 1);
+    let pre_2 = reconstruct_slot(50, &changes, 2);
+    let pre_3 = reconstruct_slot(50, &changes, 3);
+    let post_final = reconstruct_slot(50, &changes, 4);
+
+    let ok_lookup = match latest_preceding(&changes, 3) {
         Some(c) => c.index == 1 && c.value == 600,
         None => false,
     };
 
-    let ok_writes = validate_slot_write(&changes, 1, Some(600))
-        && validate_slot_write(&changes, 2, None)
-        && validate_slot_write(&changes, 9, Some(950))
-        && !validate_slot_write(&changes, 4, Some(901));
+    let ok_validation = is_strictly_sorted(&changes)
+        && !is_strictly_sorted(&unsorted)
+        && validate_block_slot_writes(&changes, &observed_ok)
+        && !validate_block_slot_writes(&changes, &observed_forged);
 
-    if pre_1 == 100 && pre_4 == 600 && pre_6 == 900 && post_final == 950 && ok_lookup && ok_writes {
+    if pre_1 == 100 && pre_2 == 600 && pre_3 == 600 && post_final == 950 && ok_lookup && ok_validation {
         0
     } else {
         1

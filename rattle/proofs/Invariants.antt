@@ -1,14 +1,16 @@
--- Loop invariants and termination measures for `rattle/src/accesses.rt` (`rattle/proofs/Invariants.antt`).
+-- Loop invariants and termination measures for `rattle/src/{accesses,together}.rt`.
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    List, None, Option, Some, length, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+    List, None, Option, Some, length, true, ℕ, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
 from Rattle.parallel_rattle_evm.crate.given use
-    accesses-change_at-given, accesses-latest_preceding-given
-from native.List use get_elem?
+    accesses-change_at-given, accesses-latest_preceding-given,
+    together-is_strictly_sorted-given, together-validate_block_slot_writes-given
+from Rattle.parallel_rattle_evm.specs use StrictlySorted, check_slot_write
+from native.List use get_elem?, get_or, take
 
 abbrev pub accesses-latest_preceding {𝓁} : accesses-latest_preceding-given {𝓁, _}
 accesses-latest_preceding = record {
@@ -28,4 +30,23 @@ accesses-change_at = record {
     × ((i : ℕ) → (c : _) → i < now.lo → get_elem? now.changes.now i ≡ Some c → c.index < now.tx_index)
     × ((i : ℕ) → (c : _) → now.hi ≤ i → get_elem? now.changes.now i ≡ Some c → now.tx_index < c.index);
   loop-exact-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub together-is_strictly_sorted {𝓁} : together-is_strictly_sorted-given {𝓁, _}
+together-is_strictly_sorted = record {
+  loop-sorted = λ now.
+    (1 ≤ now.i)
+    × (now.i ≤ length now.changes.now)
+    × StrictlySorted (take now.i now.changes.now);
+  loop-sorted-measure = λ now. length now.changes.now - now.i;
+}
+
+abbrev pub together-validate_block_slot_writes {𝓁} : together-validate_block_slot_writes-given {𝓁, _}
+together-validate_block_slot_writes = record {
+  loop-validate = λ now.
+    (now.t ≤ length now.observed.now)
+    × StrictlySorted now.changes.now
+    × ((k : ℕ) → k < now.t
+        → check_slot_write now.changes.now k (get_or now.observed.now k None) ≡ true);
+  loop-validate-measure = λ now. length now.observed.now - now.t;
 }

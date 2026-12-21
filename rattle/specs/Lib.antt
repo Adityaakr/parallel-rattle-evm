@@ -1,5 +1,5 @@
 -- AnTT specifications for the Rattle `parallel_rattle_evm` crate (`rattle/specs/Lib.antt`).
--- Matches the machine-checked definitions in `proofs/src/Accesses.antt` & `proofs/src/Plan.antt`.
+-- Matches the machine-checked definitions in `proofs/src/{Accesses,Plan,Validation}.antt`.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -40,3 +40,14 @@ reconstruct_slot base xs tx_index =
     [ None ↦ base
     | Some c ↦ c.value
     ]
+
+-- Executable boolean equality on `Option ℕ`.
+abbrev pub check_opt_eq : Option ℕ → Option ℕ → Bool
+check_opt_eq None None = true
+check_opt_eq None (Some _) = false
+check_opt_eq (Some _) None = false
+check_opt_eq (Some a) (Some b) = eqb a b
+
+-- Executable single-slot write check against the BAL.
+abbrev pub check_slot_write : List accesses-IndexedChange → ℕ → Option ℕ → Bool
+check_slot_write xs tx_index observed = check_opt_eq (change_at xs tx_index) observed

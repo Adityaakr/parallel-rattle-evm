@@ -638,8 +638,8 @@
         <div id="verdict-sub" style="font-size:16px; margin-top:3px;"></div>
       </div>
       <div class="root-box">
-        <div>Seq Root: <strong id="seq-root">-</strong></div>
-        <div>Par Root: <strong id="par-root">-</strong></div>
+        <div>MPT Seq Root: <strong id="seq-root">-</strong></div>
+        <div>MPT Par Root: <strong id="par-root">-</strong></div>
       </div>
     </div>
 
@@ -770,7 +770,7 @@
         <span id="proof-status" class="stamp">Ready — click Run above</span>
       </div>
       <pre class="notebook" id="proof-output">Waiting for live verification run...
-Tip: Click "Run antt check --no-cache Live" above to type-check all 57 declarations from scratch (~0.5s).</pre>
+Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarations from scratch (~0.5s).</pre>
     </div>
   </section>
 
@@ -786,6 +786,7 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 57 declarati
       </div>
       <div class="file-tabs" id="file-tabs">
         <button class="file-btn active" data-file="Together.antt">Together.antt</button>
+        <button class="file-btn" data-file="Validation.antt">Validation.antt</button>
         <button class="file-btn" data-file="Lifecycle.antt">Lifecycle.antt</button>
         <button class="file-btn" data-file="Plan.antt">Plan.antt</button>
         <button class="file-btn" data-file="Accesses.antt">Accesses.antt</button>
@@ -798,6 +799,7 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 57 declarati
         <button class="file-btn" data-file="plan.rs">plan.rs</button>
         <button class="file-btn" data-file="together.rs">together.rs</button>
         <button class="file-btn" data-file="encoding.rs">encoding.rs</button>
+        <button class="file-btn" data-file="mpt.rs">mpt.rs</button>
         <button class="file-btn" data-file="system_calls.rs">system_calls.rs</button>
       </div>
       <pre class="notebook" id="source-code">Loading...</pre>
@@ -1056,8 +1058,8 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 57 declarati
       <!-- QED Seal -->
       <path d="${sketchRectPath(954, 92, 132, 108)}" fill="${state === 'ok' ? cssVar('--green-fill') : cssVar('--surface')}" stroke="${state === 'ok' ? green : ink}" stroke-width="2.8"/>
       <text x="1020" y="130" text-anchor="middle" fill="${state === 'ok' ? green : ink}" font-size="23" font-weight="700">★ Q.E.D.</text>
-      <text x="1020" y="154" text-anchor="middle" fill="${ink}" font-size="13.5" font-family="var(--mono)">57/57 admitted</text>
-      <text x="1020" y="176" text-anchor="middle" fill="${cssVar('--ink-muted')}" font-size="12.5">0 holes · 0 axioms</text>
+      <text x="1020" y="154" text-anchor="middle" fill="${ink}" font-size="13.5" font-family="var(--mono)">70/70 admitted</text>
+      <text x="1020" y="176" text-anchor="middle" fill="${cssVar('--ink-muted')}" font-size="12.5">+Validation.antt</text>
     `;
   }
 

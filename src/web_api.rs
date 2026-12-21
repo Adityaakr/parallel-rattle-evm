@@ -1,4 +1,4 @@
-//! Zero-dependency JSON API logic backing the interactive `parallel-rattle-evm` web UI.
+//! Hardened JSON API backing the interactive `parallel-rattle-evm` web UI.
 
 use std::process::Command;
 use std::time::Instant;
@@ -6,15 +6,17 @@ use std::time::Instant;
 use crate::accesses::latest_preceding_entry;
 use crate::bal::{IndexedChange, SlotChanges};
 use crate::encoding::{decode_bal_rlp, encode_bal_rlp};
-use crate::evm::{create_address, op};
+use crate::evm::{create_address, op, wrap_initcode};
+use crate::json::parse_json;
 use crate::system_calls::{
     SystemCallContext, Withdrawal, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS,
 };
 use crate::together::{
-    encode_u64_arg, execute_block_parallel, execute_block_sequential, execute_full_block_parallel,
-    execute_full_block_sequential, summarize_bal, ParallelValidationError,
+    encode_u256_arg, execute_block_parallel, execute_block_sequential, execute_full_block_parallel,
+    execute_full_block_sequential, summarize_bal, BlockExecutionError, ParallelValidationError,
 };
 use crate::types::{AccountState, Address, BlockEnv, SlotKey, Transaction, WorldState};
+use crate::u256::U256;
 
 /// Minimal JSON string escaping.
 pub fn json_escape(s: &str) -> String {
@@ -37,86 +39,53 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-/// Parse a simple string value `"key":"val"` from a flat JSON object.
-pub fn parse_json_str(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let idx = body.find(&needle)?;
-    let rest = &body[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = after[1..].chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(esc) = chars.next() {
-                out.push(esc);
-            }
-        } else if c == '"' {
-            return Some(out);
-        } else {
-            out.push(c);
-        }
-    }
-    None
-}
-
-/// Parse a simple unsigned integer `"key":123` from a flat JSON object.
-pub fn parse_json_u64(body: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{}\"", key);
-    let idx = body.find(&needle)?;
-    let rest = &body[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
 pub fn token_ledger_bytecode() -> Vec<u8> {
     let mut code = Vec::new();
     code.extend([
-        op::PUSH1, 16, op::CALLDATALOAD,
-        op::PUSH1, 0, op::CALLDATALOAD, op::SLOAD,
+        op::PUSH1, 64, op::CALLDATALOAD,
+        op::PUSH0, op::CALLDATALOAD, op::SLOAD,
         op::LT,
     ]);
     let jump_dest_patch = code.len() + 1;
     code.extend([op::PUSH1, 0, op::JUMPI]);
     code.extend([
-        op::PUSH1, 16, op::CALLDATALOAD,
-        op::PUSH1, 0, op::CALLDATALOAD, op::SLOAD,
+        op::PUSH1, 64, op::CALLDATALOAD,
+        op::PUSH0, op::CALLDATALOAD, op::SLOAD,
         op::SUB,
-        op::PUSH1, 0, op::CALLDATALOAD,
+        op::PUSH0, op::CALLDATALOAD,
         op::SSTORE,
     ]);
     code.extend([
-        op::PUSH1, 16, op::CALLDATALOAD,
-        op::PUSH1, 8, op::CALLDATALOAD, op::SLOAD,
+        op::PUSH1, 64, op::CALLDATALOAD,
+        op::PUSH1, 32, op::CALLDATALOAD, op::SLOAD,
         op::ADD,
-        op::PUSH1, 8, op::CALLDATALOAD,
+        op::PUSH1, 32, op::CALLDATALOAD,
         op::SSTORE,
     ]);
     code.extend([
         op::PUSH1, 1,
-        op::PUSH1, 0, op::SLOAD,
+        op::PUSH0, op::SLOAD,
         op::ADD,
         op::DUP1,
-        op::PUSH1, 0,
+        op::PUSH0,
         op::SSTORE,
-        op::RETURN_TOP,
+        op::PUSH0,
+        op::MSTORE,
+        op::PUSH1, 32,
+        op::PUSH0,
+        op::RETURN,
     ]);
     let revert_pc = code.len() as u8;
     code[jump_dest_patch] = revert_pc;
-    code.extend([op::JUMPDEST, op::REVERT]);
+    code.extend([op::JUMPDEST, op::PUSH0, op::PUSH0, op::REVERT]);
     code
 }
 
 pub fn compute_heavy_contract(rounds: u64) -> Vec<u8> {
     let mut code = Vec::new();
     code.extend([
-        op::PUSH1, 8, op::CALLDATALOAD,
-        op::PUSH1, 0, op::CALLDATALOAD, op::SLOAD,
+        op::PUSH1, 32, op::CALLDATALOAD,
+        op::PUSH0, op::CALLDATALOAD, op::SLOAD,
         op::ADD,
         op::PUSH8,
     ]);
@@ -143,25 +112,26 @@ pub fn compute_heavy_contract(rounds: u64) -> Vec<u8> {
         op::JUMPDEST,
         op::POP,
         op::DUP1,
-        op::PUSH1, 0, op::CALLDATALOAD,
+        op::PUSH0, op::CALLDATALOAD,
         op::SSTORE,
-        op::RETURN_TOP,
+        op::PUSH0, op::MSTORE,
+        op::PUSH1, 32, op::PUSH0, op::RETURN,
     ]);
     code
 }
 
 fn token_calldata(from_slot: u64, to_slot: u64, amount: u64) -> Vec<u8> {
-    let mut data = Vec::with_capacity(24);
-    data.extend(encode_u64_arg(from_slot as u128));
-    data.extend(encode_u64_arg(to_slot as u128));
-    data.extend(encode_u64_arg(amount as u128));
+    let mut data = Vec::with_capacity(96);
+    data.extend(encode_u256_arg(from_slot));
+    data.extend(encode_u256_arg(to_slot));
+    data.extend(encode_u256_arg(amount));
     data
 }
 
 fn compute_calldata(slot: u64, delta: u64) -> Vec<u8> {
-    let mut data = Vec::with_capacity(16);
-    data.extend(encode_u64_arg(slot as u128));
-    data.extend(encode_u64_arg(delta as u128));
+    let mut data = Vec::with_capacity(64);
+    data.extend(encode_u256_arg(slot));
+    data.extend(encode_u256_arg(delta));
     data
 }
 
@@ -189,19 +159,81 @@ fn slot_num(slot: SlotKey) -> u64 {
     u64::from_be_bytes(b)
 }
 
-/// Run an interactive EIP-7928 block scenario with optional adversarial BAL tampering.
-pub fn handle_run_block(body: &str) -> String {
-    let scenario = parse_json_str(body, "scenario").unwrap_or_else(|| "lifecycle".to_string());
-    let attack = parse_json_str(body, "attack").unwrap_or_else(|| "none".to_string());
-    let threads = parse_json_u64(body, "threads").unwrap_or(4).clamp(1, 16) as usize;
-    let query_tx = parse_json_u64(body, "query_tx").unwrap_or(5);
-    let is_lifecycle = scenario == "lifecycle";
-
-    let env = BlockEnv {
-        number: 22_000_000,
-        coinbase: Address::from_u64(0xFEE),
-        base_fee: 10,
+/// Strictly parse & run an interactive EIP-7928 block scenario with optional adversarial BAL tampering.
+/// Returns `Err((status, json_body))` on malformed JSON or unknown parameters.
+pub fn handle_run_block(body: &str) -> Result<String, (&'static str, String)> {
+    let parsed = if body.trim().is_empty() {
+        parse_json("{}").unwrap()
+    } else {
+        parse_json(body).map_err(|e| {
+            (
+                "400 Bad Request",
+                format!("{{\"error\":{}}}", json_escape(&format!("invalid JSON: {:?}", e))),
+            )
+        })?
     };
+    let obj = parsed.as_object().ok_or_else(|| {
+        (
+            "400 Bad Request",
+            r#"{"error":"request body must be a JSON object"}"#.to_string(),
+        )
+    })?;
+
+    let scenario = match obj.get("scenario") {
+        None => "lifecycle".to_string(),
+        Some(v) => match v.as_str() {
+            Some(s @ ("lifecycle" | "defi" | "deploy")) => s.to_string(),
+            _ => {
+                return Err((
+                    "400 Bad Request",
+                    r#"{"error":"scenario must be one of: lifecycle, defi, deploy"}"#.to_string(),
+                ));
+            }
+        },
+    };
+
+    let attack = match obj.get("attack") {
+        None => "none".to_string(),
+        Some(v) => match v.as_str() {
+            Some(
+                a @ ("none"
+                | "header_hash"
+                | "forged_storage"
+                | "forged_withdrawal"
+                | "phantom_write"
+                | "unsorted_accounts"
+                | "drop_account"),
+            ) => a.to_string(),
+            _ => {
+                return Err((
+                    "400 Bad Request",
+                    r#"{"error":"unknown attack option"}"#.to_string(),
+                ));
+            }
+        },
+    };
+
+    let threads = match obj.get("threads") {
+        None => 4usize,
+        Some(v) => v
+            .as_u64()
+            .ok_or((
+                "400 Bad Request",
+                r#"{"error":"threads must be an integer"}"#.to_string(),
+            ))?
+            .clamp(1, 16) as usize,
+    };
+
+    let query_tx = match obj.get("query_tx") {
+        None => 5u64,
+        Some(v) => v.as_u64().ok_or((
+            "400 Bad Request",
+            r#"{"error":"query_tx must be an integer"}"#.to_string(),
+        ))?,
+    };
+
+    let is_lifecycle = scenario == "lifecycle";
+    let env = BlockEnv::new(22_000_000, Address::from_u64(0xFEE), 10u64);
 
     let alice = Address::from_u64(1);
     let bob = Address::from_u64(2);
@@ -215,20 +247,22 @@ pub fn handle_run_block(body: &str) -> String {
 
     let txs = if scenario == "deploy" {
         for addr in [alice, bob, carol] {
-            initial_state.set_balance(addr, 10_000_000_000);
+            initial_state.set_balance(addr, 10_000_000_000u64);
         }
-        let counter_code = vec![
-            op::PUSH1, 0, op::CALLDATALOAD,
-            op::PUSH1, 0, op::SLOAD,
+        let counter_runtime = vec![
+            op::PUSH0, op::CALLDATALOAD,
+            op::PUSH0, op::SLOAD,
             op::ADD,
             op::DUP1,
-            op::PUSH1, 0, op::SSTORE,
-            op::RETURN_TOP,
+            op::PUSH0, op::SSTORE,
+            op::PUSH0, op::MSTORE,
+            op::PUSH1, 32, op::PUSH0, op::RETURN,
         ];
+        let counter_init = wrap_initcode(&counter_runtime);
         let deployed = create_address(alice, 0);
         deployed_addr = Some(deployed);
         tx_descriptions = vec![
-            "Alice deploys Counter bytecode contract (CREATE)".to_string(),
+            "Alice deploys Counter bytecode contract (CREATE initcode)".to_string(),
             "Bob calls newly deployed Counter(+15) — code dependency on tx #1".to_string(),
             "Carol calls Counter(+27) — RAW storage dependency on tx #2".to_string(),
             "Alice calls Counter(+58) — RAW storage dependency on tx #3".to_string(),
@@ -238,62 +272,62 @@ pub fn handle_run_block(body: &str) -> String {
             Transaction {
                 sender: alice,
                 to: None,
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
-                data: counter_code,
+                gas_limit: 200_000,
+                gas_price: U256::from_u64(20),
+                data: counter_init,
             },
             Transaction {
                 sender: bob,
                 to: Some(deployed),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
-                data: encode_u64_arg(15).to_vec(),
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
+                data: encode_u256_arg(15u64).to_vec(),
             },
             Transaction {
                 sender: carol,
                 to: Some(deployed),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
-                data: encode_u64_arg(27).to_vec(),
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
+                data: encode_u256_arg(27u64).to_vec(),
             },
             Transaction {
                 sender: alice,
                 to: Some(deployed),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 1,
-                gas_limit: 100_000,
-                gas_price: 20,
-                data: encode_u64_arg(58).to_vec(),
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
+                data: encode_u256_arg(58u64).to_vec(),
             },
             Transaction {
                 sender: bob,
                 to: Some(carol),
-                value: 100_000,
+                value: U256::from_u64(100_000),
                 nonce: 1,
                 gas_limit: 30_000,
-                gas_price: 15,
+                gas_price: U256::from_u64(15),
                 data: Vec::new(),
             },
         ]
     } else {
         for addr in [alice, bob, carol, dave] {
-            initial_state.set_balance(addr, 10_000_000_000);
+            initial_state.set_balance(addr, 10_000_000_000u64);
         }
         let mut token_acct = AccountState {
-            balance: 0,
+            balance: U256::ZERO,
             nonce: 1,
             code: token_ledger_bytecode(),
             storage: Default::default(),
         };
-        token_acct.storage.insert(SlotKey::from_u64(1), 1_000);
-        token_acct.storage.insert(SlotKey::from_u64(2), 500);
-        token_acct.storage.insert(SlotKey::from_u64(3), 200);
+        token_acct.storage.insert(SlotKey::from_u64(1), U256::from_u64(1_000));
+        token_acct.storage.insert(SlotKey::from_u64(2), U256::from_u64(500));
+        token_acct.storage.insert(SlotKey::from_u64(3), U256::from_u64(200));
         initial_state.set_account(token, token_acct);
 
         tx_descriptions = vec![
@@ -311,73 +345,73 @@ pub fn handle_run_block(body: &str) -> String {
             Transaction {
                 sender: alice,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(1, 2, 400),
             },
             Transaction {
                 sender: bob,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(2, 3, 700),
             },
             Transaction {
                 sender: carol,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(3, 4, 850),
             },
             Transaction {
                 sender: alice,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 1,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(1, 4, 700),
             },
             Transaction {
                 sender: dave,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 0,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(4, 1, 300),
             },
             Transaction {
                 sender: alice,
                 to: Some(token),
-                value: 0,
+                value: U256::ZERO,
                 nonce: 2,
-                gas_limit: 100_000,
-                gas_price: 20,
+                gas_limit: 150_000,
+                gas_price: U256::from_u64(20),
                 data: token_calldata(1, 2, 700),
             },
             Transaction {
                 sender: bob,
                 to: Some(dave),
-                value: 50_000,
+                value: U256::from_u64(50_000),
                 nonce: 1,
                 gas_limit: 30_000,
-                gas_price: 15,
+                gas_price: U256::from_u64(15),
                 data: Vec::new(),
             },
             Transaction {
                 sender: dave,
                 to: Some(carol),
-                value: 25_000,
+                value: U256::from_u64(25_000),
                 nonce: 1,
                 gas_limit: 30_000,
-                gas_price: 15,
+                gas_price: U256::from_u64(15),
                 data: Vec::new(),
             },
         ]
@@ -386,9 +420,9 @@ pub fn handle_run_block(body: &str) -> String {
     let validator_addr = Address::from_u64(0xA001);
     let sys_ctx = SystemCallContext {
         block_number: env.number,
-        timestamp: 1_766_000_012,
-        parent_beacon_block_root: 0xDEAD_BEEF_CAFE_BABEu128,
-        parent_block_hash: 0x1234_5678_9ABC_DEF0u128,
+        timestamp: env.timestamp,
+        parent_beacon_block_root: U256::from_u128(0xDEAD_BEEF_CAFE_BABEu128),
+        parent_block_hash: U256::from_u128(0x1234_5678_9ABC_DEF0u128),
         withdrawals: vec![
             Withdrawal {
                 index: 100,
@@ -410,14 +444,14 @@ pub fn handle_run_block(body: &str) -> String {
         execute_full_block_sequential(&initial_state, &env, &txs, &sys_ctx)
     } else {
         execute_block_sequential(&initial_state, &env, &txs)
-    };
+    }
+    .expect("preset scenario must be valid");
     let seq_us = t_seq.elapsed().as_micros();
 
     let rlp_roundtrip_ok = decode_bal_rlp(&encode_bal_rlp(&seq.bal))
         .map(|d| d == seq.bal)
         .unwrap_or(false);
 
-    // Optionally apply an adversarial BAL attack to prove rejection!
     let mut bal_for_par = seq.bal.clone();
     let mut check_header_hash = false;
     let attack_applied = match attack.as_str() {
@@ -428,7 +462,8 @@ pub fn handle_run_block(body: &str) -> String {
                 .iter_mut()
                 .find(|a| !a.storage_changes.is_empty())
             {
-                acct.storage_changes[0].changes[0].value += 1;
+                acct.storage_changes[0].changes[0].value =
+                    acct.storage_changes[0].changes[0].value + U256::ONE;
             }
             "Tampered BAL byte vs Keccak-256 header block_access_list_hash"
         }
@@ -438,7 +473,8 @@ pub fn handle_run_block(body: &str) -> String {
                 .iter_mut()
                 .find(|a| !a.storage_changes.is_empty())
             {
-                acct.storage_changes[0].changes[0].value += 1;
+                acct.storage_changes[0].changes[0].value =
+                    acct.storage_changes[0].changes[0].value + U256::ONE;
             }
             "Forged +1 on first storage post-value in BAL"
         }
@@ -449,14 +485,14 @@ pub fn handle_run_block(body: &str) -> String {
                 .find(|a| a.address == validator_addr)
             {
                 if let Some(c) = acct.balance_changes.last_mut() {
-                    c.value += 1;
+                    c.value = c.value + U256::ONE;
                 }
             } else if let Some(acct) = bal_for_par
                 .accounts
                 .iter_mut()
                 .find(|a| !a.balance_changes.is_empty())
             {
-                acct.balance_changes[0].value += 1;
+                acct.balance_changes[0].value = acct.balance_changes[0].value + U256::ONE;
             }
             "Forged +1 wei on post-execution withdrawal (block_access_index = n + 1)"
         }
@@ -464,7 +500,7 @@ pub fn handle_run_block(body: &str) -> String {
             if let Some(acct) = bal_for_par.accounts.first_mut() {
                 acct.storage_changes.push(SlotChanges {
                     slot: SlotKey::from_u64(999),
-                    changes: vec![IndexedChange::new(1, 777777)],
+                    changes: vec![IndexedChange::new(1, U256::from_u64(777777))],
                 });
             }
             "Injected phantom storage write (slot 999, tx #1) into BAL"
@@ -506,10 +542,12 @@ pub fn handle_run_block(body: &str) -> String {
     } else if check_header_hash {
         match crate::encoding::verify_bal_hash(&bal_for_par, seq.bal_hash) {
             Ok(_) => execute_block_parallel(&initial_state, &env, &txs, &bal_for_par, threads),
-            Err(m) => Err(ParallelValidationError::BalHashMismatch {
-                expected: m.expected,
-                computed: m.computed,
-            }),
+            Err(m) => Err(BlockExecutionError::Validation(
+                ParallelValidationError::BalHashMismatch {
+                    expected: m.expected,
+                    computed: m.computed,
+                },
+            )),
         }
     } else {
         execute_block_parallel(&initial_state, &env, &txs, &bal_for_par, threads)
@@ -518,24 +556,25 @@ pub fn handle_run_block(body: &str) -> String {
 
     let (par_ok, par_root, par_err, exact_match) = match &par_res {
         Ok(par) => {
-            let root = format!("0x{:016x}", par.final_state.state_root_hash());
-            let matched = par.final_state == seq.final_state && par.receipts == seq.receipts;
+            let root = par.state_root.short_hex();
+            let matched = par.final_state == seq.final_state
+                && par.receipts == seq.receipts
+                && par.state_root == seq.state_root;
             (true, Some(root), None, matched)
         }
-        Err(err) => (false, None, Some(format_validation_error(err)), false),
+        Err(err) => (false, None, Some(format_block_error(err)), false),
     };
 
-    // Build per-tx receipts JSON
     let mut receipts_json = String::from("[");
     for (i, r) in seq.receipts.iter().enumerate() {
         if i > 0 {
             receipts_json.push(',');
         }
         let desc = tx_descriptions.get(i).map(|s| s.as_str()).unwrap_or("");
-        let return_u128 = if r.return_data.len() == 16 {
-            let mut b = [0u8; 16];
+        let return_str = if r.return_data.len() == 32 {
+            let mut b = [0u8; 32];
             b.copy_from_slice(&r.return_data);
-            Some(u128::from_be_bytes(b).to_string())
+            Some(U256::from_be_bytes(b).to_dec_string())
         } else {
             None
         };
@@ -549,7 +588,7 @@ pub fn handle_run_block(body: &str) -> String {
                 .as_deref()
                 .map(json_escape)
                 .unwrap_or_else(|| "null".to_string()),
-            return_u128
+            return_str
                 .as_deref()
                 .map(json_escape)
                 .unwrap_or_else(|| "null".to_string())
@@ -557,7 +596,6 @@ pub fn handle_run_block(body: &str) -> String {
     }
     receipts_json.push(']');
 
-    // Build BAL + `accesses.rs` preceding lookup inspection at `query_tx`
     let mut bal_accounts_json = String::from("[");
     for (ai, acct) in seq.bal.accounts.iter().enumerate() {
         if ai > 0 {
@@ -578,15 +616,19 @@ pub fn handle_run_block(body: &str) -> String {
                 if ci > 0 {
                     ch_json.push(',');
                 }
-                ch_json.push_str(&format!("{{\"index\":{},\"value\":{}}}", c.index, c.value));
+                ch_json.push_str(&format!(
+                    "{{\"index\":{},\"value\":{}}}",
+                    c.index,
+                    json_escape(&c.value.to_dec_string())
+                ));
             }
             ch_json.push(']');
 
             slots_json.push_str(&format!(
                 "{{\"slot\":{},\"initial\":{},\"prestate_at_query\":{},\"preceding_tx\":{},\"changes\":{}}}",
                 slot_num(sc.slot),
-                base_val,
-                pre_val,
+                json_escape(&base_val.to_dec_string()),
+                json_escape(&pre_val.to_dec_string()),
                 prec_idx,
                 ch_json
             ));
@@ -598,7 +640,11 @@ pub fn handle_run_block(body: &str) -> String {
             if ci > 0 {
                 bal_ch_json.push(',');
             }
-            bal_ch_json.push_str(&format!("{{\"index\":{},\"value\":{}}}", c.index, c.value));
+            bal_ch_json.push_str(&format!(
+                "{{\"index\":{},\"value\":{}}}",
+                c.index,
+                json_escape(&c.value.to_dec_string())
+            ));
         }
         bal_ch_json.push(']');
 
@@ -624,10 +670,10 @@ pub fn handle_run_block(body: &str) -> String {
     bal_accounts_json.push(']');
 
     let stats = summarize_bal(&seq.bal);
-    let seq_root = format!("0x{:016x}", seq.final_state.state_root_hash());
+    let seq_root = seq.state_root.short_hex();
 
-    format!(
-        "{{\"scenario\":{},\"lifecycle\":{},\"threads\":{},\"query_tx\":{},\"attack\":{},\"attack_description\":{},\"seq_root\":{},\"par_ok\":{},\"par_root\":{},\"par_error\":{},\"exact_match\":{},\"seq_us\":{},\"par_us\":{},\"bal_hash\":{},\"ssz_root\":{},\"rlp_size\":{},\"ssz_size\":{},\"rlp_roundtrip_ok\":{},\"stats\":{{\"accounts\":{},\"modified_slots\":{},\"storage_writes\":{},\"balance_writes\":{},\"nonce_writes\":{},\"max_writes_per_slot\":{}}},\"receipts\":{},\"bal\":{}}}",
+    Ok(format!(
+        "{{\"scenario\":{},\"lifecycle\":{},\"threads\":{},\"query_tx\":{},\"attack\":{},\"attack_description\":{},\"seq_root\":{},\"par_ok\":{},\"par_root\":{},\"par_error\":{},\"exact_match\":{},\"seq_us\":{},\"par_us\":{},\"bal_hash\":{},\"ssz_root\":{},\"receipts_root\":{},\"rlp_size\":{},\"ssz_size\":{},\"rlp_roundtrip_ok\":{},\"stats\":{{\"accounts\":{},\"modified_slots\":{},\"storage_writes\":{},\"balance_writes\":{},\"nonce_writes\":{},\"max_writes_per_slot\":{}}},\"receipts\":{},\"bal\":{}}}",
         json_escape(&scenario),
         is_lifecycle,
         threads,
@@ -649,6 +695,7 @@ pub fn handle_run_block(body: &str) -> String {
         par_us,
         json_escape(&seq.bal_hash.to_hex()),
         json_escape(&seq.ssz_root.to_hex()),
+        json_escape(&seq.receipts_root.to_hex()),
         seq.rlp_size,
         seq.ssz_size,
         rlp_roundtrip_ok,
@@ -660,76 +707,120 @@ pub fn handle_run_block(body: &str) -> String {
         stats.max_writes_to_single_slot,
         receipts_json,
         bal_accounts_json
-    )
+    ))
 }
 
-fn format_validation_error(err: &ParallelValidationError) -> String {
+fn format_block_error(err: &BlockExecutionError) -> String {
     match err {
-        ParallelValidationError::BalHashMismatch { expected, computed } => {
-            format!(
+        BlockExecutionError::InvalidTransaction(e) => format!("InvalidTransaction: {:?}", e),
+        BlockExecutionError::Validation(v) => match v {
+            ParallelValidationError::BalHashMismatch { expected, computed } => format!(
                 "BalHashMismatch: header expected {}, computed {}",
                 expected.short_hex(),
                 computed.short_hex()
-            )
-        }
-        ParallelValidationError::InvalidBalOrdering(e) => {
-            format!("InvalidBalOrdering: {:?}", e)
-        }
-        ParallelValidationError::UndeclaredAccountRead { tx_index, address } => {
-            format!("UndeclaredAccountRead at tx #{}: account {:?}", tx_index, address)
-        }
-        ParallelValidationError::UndeclaredStorageRead {
-            tx_index,
-            address,
-            slot,
-        } => {
-            format!(
+            ),
+            ParallelValidationError::InvalidBalOrdering(e) => {
+                format!("InvalidBalOrdering: {:?}", e)
+            }
+            ParallelValidationError::UndeclaredAccountRead { tx_index, address } => {
+                format!("UndeclaredAccountRead at tx #{}: account {:?}", tx_index, address)
+            }
+            ParallelValidationError::UndeclaredStorageRead {
+                tx_index,
+                address,
+                slot,
+            } => format!(
                 "UndeclaredStorageRead at tx #{}: account {:?}, {:?}",
                 tx_index, address, slot
-            )
-        }
-        ParallelValidationError::MissingOrMismatchedWrite {
-            tx_index,
-            address,
-            field,
-            slot,
-        } => {
-            format!(
+            ),
+            ParallelValidationError::PhantomBalAccount { address } => {
+                format!("PhantomBalAccount: untouched account {:?}", address)
+            }
+            ParallelValidationError::PhantomBalStorageRead { address, slot } => format!(
+                "PhantomBalStorageRead: unread slot {:?} on {:?}",
+                slot, address
+            ),
+            ParallelValidationError::MissingOrMismatchedWrite {
+                tx_index,
+                address,
+                field,
+                slot,
+            } => format!(
                 "MissingOrMismatchedWrite at tx #{}: field='{}', account {:?}, slot={:?}",
                 tx_index, field, address, slot
-            )
-        }
-        ParallelValidationError::PhantomBalWrite {
-            tx_index,
-            address,
-            field,
-            slot,
-        } => {
-            format!(
+            ),
+            ParallelValidationError::PhantomBalWrite {
+                tx_index,
+                address,
+                field,
+                slot,
+            } => format!(
                 "PhantomBalWrite at tx #{}: field='{}', account {:?}, slot={:?}",
                 tx_index, field, address, slot
-            )
-        }
+            ),
+        },
     }
 }
 
-/// Run the real multi-thread throughput benchmark and return timings + state roots.
-pub fn handle_benchmark(body: &str) -> String {
-    let tx_count = parse_json_u64(body, "tx_count").unwrap_or(200).clamp(16, 400) as usize;
-    let slots = parse_json_u64(body, "slots").unwrap_or(16).clamp(1, 64) as usize;
-    let rounds = parse_json_u64(body, "rounds").unwrap_or(2000).clamp(200, 4000);
-
-    let env = BlockEnv {
-        number: 22_000_001,
-        coinbase: Address::from_u64(0xFEE),
-        base_fee: 10,
+/// Strictly parse & run the multi-thread throughput benchmark.
+pub fn handle_benchmark(body: &str) -> Result<String, (&'static str, String)> {
+    let parsed = if body.trim().is_empty() {
+        parse_json("{}").unwrap()
+    } else {
+        parse_json(body).map_err(|e| {
+            (
+                "400 Bad Request",
+                format!("{{\"error\":{}}}", json_escape(&format!("invalid JSON: {:?}", e))),
+            )
+        })?
     };
+    let obj = parsed.as_object().ok_or_else(|| {
+        (
+            "400 Bad Request",
+            r#"{"error":"request body must be a JSON object"}"#.to_string(),
+        )
+    })?;
+
+    let tx_count = match obj.get("tx_count") {
+        None => 200usize,
+        Some(v) => v
+            .as_u64()
+            .ok_or((
+                "400 Bad Request",
+                r#"{"error":"tx_count must be an integer"}"#.to_string(),
+            ))?
+            .clamp(16, 400) as usize,
+    };
+    let slots = match obj.get("slots") {
+        None => 16usize,
+        Some(v) => v
+            .as_u64()
+            .ok_or((
+                "400 Bad Request",
+                r#"{"error":"slots must be an integer"}"#.to_string(),
+            ))?
+            .clamp(1, 64) as usize,
+    };
+    let rounds = match obj.get("rounds") {
+        None => 2000u64,
+        Some(v) => v
+            .as_u64()
+            .ok_or((
+                "400 Bad Request",
+                r#"{"error":"rounds must be an integer"}"#.to_string(),
+            ))?
+            .clamp(200, 4000),
+    };
+
+    let mut env = BlockEnv::new(22_000_001, Address::from_u64(0xFEE), 10u64);
+    env.gas_limit = 300_000_000;
+
     let contract = Address::from_u64(0x2000);
     let mut state = WorldState::new();
     state.set_account(
         contract,
         AccountState {
-            balance: 0,
+            balance: U256::ZERO,
             nonce: 1,
             code: compute_heavy_contract(rounds),
             storage: Default::default(),
@@ -739,23 +830,23 @@ pub fn handle_benchmark(body: &str) -> String {
     let mut txs = Vec::with_capacity(tx_count);
     for i in 0..tx_count {
         let sender = Address::from_u64(0x10_000 + i as u64);
-        state.set_balance(sender, 1_000_000_000_000);
+        state.set_balance(sender, 1_000_000_000_000u64);
         let slot = (i % slots) as u64;
         txs.push(Transaction {
             sender,
             to: Some(contract),
-            value: 0,
+            value: U256::ZERO,
             nonce: 0,
             gas_limit: 500_000,
-            gas_price: 15,
+            gas_price: U256::from_u64(15),
             data: compute_calldata(slot, (i + 1) as u64),
         });
     }
 
     let t0 = Instant::now();
-    let seq = execute_block_sequential(&state, &env, &txs);
+    let seq = execute_block_sequential(&state, &env, &txs).expect("benchmark sequential valid");
     let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let seq_root = format!("0x{:016x}", seq.final_state.state_root_hash());
+    let seq_root = seq.state_root.short_hex();
 
     let mut runs_json = String::from("[");
     for (idx, threads) in [1usize, 2, 4, 8].iter().enumerate() {
@@ -766,8 +857,10 @@ pub fn handle_benchmark(body: &str) -> String {
         let par = execute_block_parallel(&state, &env, &txs, &seq.bal, *threads)
             .expect("benchmark BAL must be valid");
         let par_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        let matched = par.final_state == seq.final_state && par.receipts == seq.receipts;
-        let root = format!("0x{:016x}", par.final_state.state_root_hash());
+        let matched = par.final_state == seq.final_state
+            && par.receipts == seq.receipts
+            && par.state_root == seq.state_root;
+        let root = par.state_root.short_hex();
         let speedup = if par_ms > 0.0001 { seq_ms / par_ms } else { 1.0 };
         runs_json.push_str(&format!(
             "{{\"threads\":{},\"ms\":{:.3},\"speedup\":{:.2},\"root\":{},\"match\":{}}}",
@@ -780,7 +873,7 @@ pub fn handle_benchmark(body: &str) -> String {
     }
     runs_json.push(']');
 
-    format!(
+    Ok(format!(
         "{{\"tx_count\":{},\"slots\":{},\"rounds\":{},\"seq_ms\":{:.3},\"seq_root\":{},\"runs\":{}}}",
         tx_count,
         slots,
@@ -788,7 +881,7 @@ pub fn handle_benchmark(body: &str) -> String {
         seq_ms,
         json_escape(&seq_root),
         runs_json
-    )
+    ))
 }
 
 /// Run the real AnTT proof checker (`./scripts/verify-proofs.sh`) live and return its kernel output.
@@ -831,6 +924,7 @@ pub fn handle_source_file(repo_root: &str, name: &str) -> Option<String> {
         "Plan.antt" => "proofs/src/Plan.antt",
         "Together.antt" => "proofs/src/Together.antt",
         "Lifecycle.antt" => "proofs/src/Lifecycle.antt",
+        "Validation.antt" => "proofs/src/Validation.antt",
         "accesses.rt" => "rattle/src/accesses.rt",
         "plan.rt" => "rattle/src/plan.rt",
         "together.rt" => "rattle/src/together.rt",
@@ -839,6 +933,7 @@ pub fn handle_source_file(repo_root: &str, name: &str) -> Option<String> {
         "plan.rs" => "src/plan.rs",
         "together.rs" => "src/together.rs",
         "encoding.rs" => "src/encoding.rs",
+        "mpt.rs" => "src/mpt.rs",
         "system_calls.rs" => "src/system_calls.rs",
         _ => return None,
     };

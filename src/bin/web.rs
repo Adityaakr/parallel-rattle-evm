@@ -1,4 +1,4 @@
-//! Zero-dependency HTTP server for the `parallel-rattle-evm` interactive frontend.
+//! Hardened zero-dependency HTTP server for the `parallel-rattle-evm` interactive frontend.
 //!
 //! Usage:
 //!   cargo run --release --bin web -- [--port 8792] [--antt-dir /path/to/rattle/antt]
@@ -8,12 +8,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use parallel_rattle_evm::web_api::{
     handle_benchmark, handle_run_block, handle_source_file, handle_verify_proofs,
 };
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_HEADER_LINES: usize = 64;
 
 struct ServerConfig {
     repo_root: String,
@@ -33,6 +36,9 @@ fn send_response(stream: &mut TcpStream, status: &str, content_type: &str, body:
 }
 
 fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -44,30 +50,84 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
     }
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") {
+        send_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"malformed HTTP request line"}"#,
+        );
         return;
     }
     let method = parts[0];
     let target = parts[1];
 
     let mut content_length: usize = 0;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADER_LINES {
+            send_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "application/json",
+                br#"{"error":"too many headers"}"#,
+            );
+            return;
+        }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0).min(1024 * 64);
+                match v.trim().parse::<usize>() {
+                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
+                    Ok(_) => {
+                        send_response(
+                            &mut stream,
+                            "413 Payload Too Large",
+                            "application/json",
+                            br#"{"error":"request body exceeds 64 KiB limit"}"#,
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        send_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            br#"{"error":"invalid Content-Length header"}"#,
+                        );
+                        return;
+                    }
+                }
             }
         }
     }
 
     let mut body_buf = vec![0u8; content_length];
-    if content_length > 0 {
-        let _ = reader.read_exact(&mut body_buf);
+    if content_length > 0 && reader.read_exact(&mut body_buf).is_err() {
+        send_response(
+            &mut stream,
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"incomplete request body"}"#,
+        );
+        return;
     }
-    let body = String::from_utf8_lossy(&body_buf);
+    let body = match std::str::from_utf8(&body_buf) {
+        Ok(s) => s,
+        Err(_) => {
+            send_response(
+                &mut stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"error":"request body must be valid UTF-8"}"#,
+            );
+            return;
+        }
+    };
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
@@ -92,14 +152,18 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
                 br#"{"status":"ok","engine":"parallel-rattle-evm"}"#,
             );
         }
-        ("POST", "/api/run-block") => {
-            let json = handle_run_block(&body);
-            send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
-        }
-        ("POST", "/api/benchmark") => {
-            let json = handle_benchmark(&body);
-            send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
-        }
+        ("POST", "/api/run-block") => match handle_run_block(body) {
+            Ok(json) => send_response(&mut stream, "200 OK", "application/json", json.as_bytes()),
+            Err((status, err)) => {
+                send_response(&mut stream, status, "application/json", err.as_bytes())
+            }
+        },
+        ("POST", "/api/benchmark") => match handle_benchmark(body) {
+            Ok(json) => send_response(&mut stream, "200 OK", "application/json", json.as_bytes()),
+            Err((status, err)) => {
+                send_response(&mut stream, status, "application/json", err.as_bytes())
+            }
+        },
         ("POST", "/api/verify-proofs") => {
             let json = handle_verify_proofs(&cfg.repo_root, &cfg.antt_dir);
             send_response(&mut stream, "200 OK", "application/json", json.as_bytes());
@@ -120,6 +184,14 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
                     br#"{"error":"unknown source file"}"#,
                 ),
             }
+        }
+        (_, "/api/run-block" | "/api/benchmark" | "/api/verify-proofs") => {
+            send_response(
+                &mut stream,
+                "405 Method Not Allowed",
+                "application/json",
+                br#"{"error":"use POST for this endpoint"}"#,
+            );
         }
         _ => {
             send_response(

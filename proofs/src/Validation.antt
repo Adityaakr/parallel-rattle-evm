@@ -1,0 +1,151 @@
+-- Executable BAL Validation Path Soundness (`Validation.antt`)
+--
+-- Bridges the concrete executable boolean validation routines in `src/bal.rs`,
+-- `src/together.rs`, and `rattle/src/together.rt` directly into the semantic
+-- equivalence theorems of `Together.antt`:
+--
+--   1. `check_strictly_sorted xs ≡ true`  ⟹  `StrictlySorted xs`
+--   2. `check_slot_write xs t obs ≡ true` ⟹  `change_at xs t ≡ obs`
+--   3. `validate_block_for_loc ... ≡ true` (for all `loc`)
+--        ⟹  `ParValidated`
+--        ⟹  every parallel transaction outcome == sequential outcome
+--           AND final reconstructed state == sequential final state!
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from native.Bool use
+    all_below, eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, of_all_below
+from parallel_rattle_evm.Accesses use
+    Change, SortedFrom, StrictlySorted, change_at, sf_cons, sf_nil
+from parallel_rattle_evm.Plan use BAL, State, reconstruct
+from parallel_rattle_evm.Together use
+    ExecFn, ParValidated, par_final_state_eq_seq_final_state, par_outcome,
+    par_outcome_eq_seq_outcome, seq_outcome, seq_state
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- Executable boolean checker mirroring `bal::check_strictly_sorted_changes`
+-- and `rattle/src/together.rt::is_strictly_sorted`.
+abbrev pub check_sorted_from : ℕ → List (Change ℕ) → Bool
+check_sorted_from _ [] = true
+check_sorted_from lo (c ∷ xs) = leb lo c.idx && check_sorted_from (suc c.idx) xs
+
+abbrev pub check_strictly_sorted : List (Change ℕ) → Bool
+check_strictly_sorted xs = check_sorted_from 0 xs
+
+-- Executable boolean equality on `Option ℕ` mirroring `rattle/src/together.rt::validate_slot_write`.
+abbrev pub check_opt_eq : Option ℕ → Option ℕ → Bool
+check_opt_eq none none = true
+check_opt_eq none (some _) = false
+check_opt_eq (some _) none = false
+check_opt_eq (some a) (some b) = eqb a b
+
+-- Executable boolean checker for a single `(location, tx_index)` write against the BAL.
+abbrev pub check_slot_write : List (Change ℕ) → ℕ → Option ℕ → Bool
+check_slot_write xs t observed = check_opt_eq (change_at xs t) observed
+
+-- Executable boolean validator for one location across all `n` transactions in a block:
+-- checks both strict ordering AND exact per-tx write match for every `t < n`.
+abbrev pub validate_loc_block :
+    {Loc Tx Receipt : Type 0}
+    → ExecFn Loc ℕ Tx Receipt
+    → State Loc ℕ
+    → BAL Loc ℕ
+    → (ℕ → Tx)
+    → ℕ
+    → Loc
+    → Bool
+validate_loc_block exec s0 bal txs n loc =
+  check_strictly_sorted (bal loc)
+  && all_below n (λ t. check_slot_write (bal loc) t ((par_outcome exec s0 bal txs t).writes loc))
+
+-- Helper: `a && b ≡ true` splits into `a ≡ true` and `b ≡ true`.
+and_true_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_true_left true b _ = refl
+and_true_left false b h = absurd (grind h)
+
+and_true_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_true_right true b h = h
+and_true_right false b h = absurd (grind h)
+
+-- Theorem 5a (Executable Ordering Check Soundness):
+-- Whenever `check_sorted_from lo xs ≡ true`, `xs` satisfies `SortedFrom ℕ lo xs`.
+pub check_sorted_from_sound :
+    (lo : ℕ) (xs : List (Change ℕ)) → check_sorted_from lo xs ≡ true → SortedFrom ℕ lo xs
+check_sorted_from_sound lo [] _ = sf_nil lo
+check_sorted_from_sound lo (c ∷ xs) h =
+  let h_le_b : leb lo c.idx ≡ true = and_true_left (leb lo c.idx) (check_sorted_from (suc c.idx) xs) h in
+  let h_tail_b : check_sorted_from (suc c.idx) xs ≡ true =
+        and_true_right (leb lo c.idx) (check_sorted_from (suc c.idx) xs) h in
+  let h_le : lo ≤ c.idx = (leb-eq-true_iff lo c.idx).0 h_le_b in
+  sf_cons lo c xs h_le (check_sorted_from_sound (suc c.idx) xs h_tail_b)
+
+pub check_strictly_sorted_sound :
+    (xs : List (Change ℕ)) → check_strictly_sorted xs ≡ true → StrictlySorted xs
+check_strictly_sorted_sound xs h = check_sorted_from_sound 0 xs h
+
+-- Theorem 5b (Executable Option-Write Comparison Soundness):
+-- Whenever `check_opt_eq a b ≡ true`, `a ≡ b`.
+pub check_opt_eq_sound : (a b : Option ℕ) → check_opt_eq a b ≡ true → a ≡ b
+check_opt_eq_sound none none _ = refl
+check_opt_eq_sound none (some _) h = absurd (grind h)
+check_opt_eq_sound (some _) none h = absurd (grind h)
+check_opt_eq_sound (some a) (some b) h = ap some ((eqb-eq-true_iff a b).0 h)
+
+pub check_slot_write_sound :
+    (xs : List (Change ℕ)) (t : ℕ) (obs : Option ℕ)
+    → check_slot_write xs t obs ≡ true → change_at xs t ≡ obs
+check_slot_write_sound xs t obs h = check_opt_eq_sound (change_at xs t) obs h
+
+-- Theorem 5c (Executable Validator Acceptance ⟹ `ParValidated` Certificate):
+pub validator_sound :
+    {Loc Tx Receipt : Type 0}
+    (exec : ExecFn Loc ℕ Tx Receipt)
+    (s0 : State Loc ℕ)
+    (bal : BAL Loc ℕ)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ((loc : Loc) → validate_loc_block exec s0 bal txs n loc ≡ true)
+    → ParValidated Loc ℕ Tx Receipt exec s0 bal txs n
+validator_sound exec s0 bal txs n h_all =
+  record {
+    sorted = λ loc.
+      check_strictly_sorted_sound (bal loc)
+        (and_true_left
+          (check_strictly_sorted (bal loc))
+          (all_below n (λ t. check_slot_write (bal loc) t ((par_outcome exec s0 bal txs t).writes loc)))
+          (h_all loc));
+    writes_match = λ t hlt loc.
+      let h_writes_all :
+            all_below n (λ k. check_slot_write (bal loc) k ((par_outcome exec s0 bal txs k).writes loc)) ≡ true =
+            and_true_right
+              (check_strictly_sorted (bal loc))
+              (all_below n (λ k. check_slot_write (bal loc) k ((par_outcome exec s0 bal txs k).writes loc)))
+              (h_all loc) in
+      let h_t : check_slot_write (bal loc) t ((par_outcome exec s0 bal txs t).writes loc) ≡ true =
+            of_all_below n
+              (λ k. check_slot_write (bal loc) k ((par_outcome exec s0 bal txs k).writes loc))
+              h_writes_all t hlt in
+      check_slot_write_sound (bal loc) t ((par_outcome exec s0 bal txs t).writes loc) h_t;
+  }
+
+-- Theorem 5d (End-to-End Executable Validation ⟹ Parallel ≡ Sequential):
+-- If the concrete boolean validator accepts every location, then:
+--   1. Every parallel transaction `t < n` yields the exact same `Outcome` as sequential execution, AND
+--   2. The final reconstructed world state equals the sequential post-block world state.
+pub executable_validation_implies_equivalence :
+    {Loc Tx Receipt : Type 0}
+    (exec : ExecFn Loc ℕ Tx Receipt)
+    (s0 : State Loc ℕ)
+    (bal : BAL Loc ℕ)
+    (txs : ℕ → Tx)
+    (n : ℕ)
+    → ((loc : Loc) → validate_loc_block exec s0 bal txs n loc ≡ true)
+    → (((t : ℕ) → t < n → par_outcome exec s0 bal txs t ≡ seq_outcome exec s0 txs t)
+       × (reconstruct s0 bal n ≡ seq_state exec s0 txs n))
+executable_validation_implies_equivalence exec s0 bal txs n h_all =
+  let cert = validator_sound exec s0 bal txs n h_all in
+  ( λ t hlt. par_outcome_eq_seq_outcome exec s0 bal txs n cert t hlt
+  , par_final_state_eq_seq_final_state exec s0 bal txs n cert
+  )

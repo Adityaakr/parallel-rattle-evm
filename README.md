@@ -2,8 +2,8 @@
 
 > **An EIP-7928 parallel Ethereum execution engine with machine-checked AnTT / Rattle proofs that validated parallel execution produces the exact same results as sequential execution.**
 
-[![AnTT Proofs](https://img.shields.io/badge/AnTT%20Proofs-57%2F57%20Admitted%20(0%20holes%2C%200%20axioms)-10b981?style=flat-square)](#machine-checked-formal-proofs-5757-admitted)
-[![EIP-7928](https://img.shields.io/badge/EIP--7928-Full%200..n%2B1%20Lifecycle%20%2B%20RLP%2FSSZ%20%2B%20Keccak--256-3b82f6?style=flat-square)](#eip-7928-block-level-access-lists-end-to-end)
+[![AnTT Proofs](https://img.shields.io/badge/AnTT%20Proofs-70%2F70%20Admitted%20(0%20holes%2C%200%20axioms)-10b981?style=flat-square)](#machine-checked-formal-proofs-7070-admitted)
+[![EIP-7928](https://img.shields.io/badge/EIP--7928-Full%20U256%20EVM%20%2B%20MPT%20%2B%200..n%2B1%20%2B%20RLP%2FSSZ-3b82f6?style=flat-square)](#eip-7928-block-level-access-lists-end-to-end)
 [![Rust](https://img.shields.io/badge/Rust-Zero%20External%20Dependencies-f59e0b?style=flat-square)](#quick-start)
 [![Rattle](https://img.shields.io/badge/Rattle-Bazel%20x86--64%20Linux%20ELF%20Ready-7c3aed?style=flat-square)](#normal-rust-vs-rattle--antt-deep-comparison)
 
@@ -286,7 +286,7 @@ By strong induction on `t = 0, 1, ..., n + 1`: there must exist a **smallest** i
 
 ---
 
-## Machine-Checked Formal Proofs (`57/57` Admitted)
+## Machine-Checked Formal Proofs (`70/70` Admitted)
 
 ![Machine-Checked AnTT Proof Chain](docs/diagrams/antt-proof-chain.svg)
 
@@ -299,6 +299,7 @@ Every theorem below is checked directly by AnTT's kernel (`antt check --no-cache
 | [`Plan.antt`](proofs/src/Plan.antt) | 10 | `reconstruct_zero`, `reconstruct_step` | `reconstruct s0 bal 0 ≡ s0` and `reconstruct s0 bal (suc t) ≡ apply_writes (reconstruct s0 bal t) (bal_writes_at bal t)`. |
 | [`Together.antt`](proofs/src/Together.antt) | 10 | `par_prestate_eq_seq_state`, `par_outcome_eq_seq_outcome`, `par_receipt_eq_seq_receipt`, `par_final_state_eq_seq_final_state` | For **any** deterministic `ExecFn`, validated parallel execution produces identical pre-states, outcomes, receipts, and final state as sequential execution. |
 | [`Lifecycle.antt`](proofs/src/Lifecycle.antt) | 10 | `lifecycle_tx_outcome_eq`, `lifecycle_final_state_eq` | Extends equivalence to the full 3-phase EIP-7928 timeline (`0` pre-exec system calls + `1..=n` parallel txs + `n+1` post-exec withdrawals → final state at `n+2`). |
+| [`Validation.antt`](proofs/src/Validation.antt) | 13 | `check_strictly_sorted_sound`, `check_slot_write_sound`, `validator_sound`, `executable_validation_implies_equivalence` | Bridges the concrete executable boolean BAL validator (`is_strictly_sorted` + `validate_slot_write` across `0..n`) directly to `ParValidated` and full `Parallel ≡ Sequential` equivalence. |
 
 ### Live `antt check --no-cache` Output
 
@@ -309,7 +310,8 @@ proofs/src/Lib.antt:           0 declaration(s) admitted, 0 rejected, 0 with hol
 proofs/src/Plan.antt:         10 declaration(s) admitted, 0 rejected, 0 with holes
 proofs/src/Together.antt:     10 declaration(s) admitted, 0 rejected, 0 with holes
 proofs/src/Lifecycle.antt:    10 declaration(s) admitted, 0 rejected, 0 with holes
-1 library checked together: 6 module(s), 57 declaration(s) admitted, 0 not, in 0.50 s
+proofs/src/Validation.antt:   13 declaration(s) admitted, 0 rejected, 0 with holes
+1 library checked together: 7 module(s), 70 declaration(s) admitted, 0 not, in 0.50 s
 ```
 
 ---
