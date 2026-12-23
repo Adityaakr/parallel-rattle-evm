@@ -486,3 +486,106 @@ fn rejects_unsorted_bal_forged_write_phantom_write_and_undeclared_read() {
 
     assert_eq!(latest_preceding::<U256>(&[], 5), None);
 }
+
+/// EIP-7928: a BAL must list every touched account and the exact post-values, with
+/// unique ascending slots and indices. Each forgery is one edit of an honest BAL.
+#[test]
+fn rejects_forged_storage_dropped_account_duplicate_slot_and_descending_indices() {
+    let env = BlockEnv::new(7, Address::from_u64(0x77), 1u64);
+    let alice = Address::from_u64(1);
+    let writer = Address::from_u64(2);
+    let reader = Address::from_u64(3);
+    let mut s0 = WorldState::new();
+    s0.set_balance(alice, 10_000_000u64);
+    let contracts = [
+        // sstore(5, sload(5) + 1)
+        (
+            writer,
+            vec![
+                op::PUSH1, 5, op::SLOAD, op::PUSH1, 1, op::ADD, op::PUSH1, 5, op::SSTORE, op::STOP,
+            ],
+        ),
+        // sload(5)
+        (reader, vec![op::PUSH1, 5, op::SLOAD, op::STOP]),
+    ];
+    for (address, code) in contracts {
+        s0.set_account(
+            address,
+            AccountState {
+                nonce: 1,
+                code,
+                ..Default::default()
+            },
+        );
+    }
+    let txs: Vec<Transaction> = [writer, writer, reader]
+        .into_iter()
+        .enumerate()
+        .map(|(nonce, to)| Transaction {
+            sender: alice,
+            to: Some(to),
+            value: U256::ZERO,
+            nonce: nonce as u64,
+            gas_limit: 60_000,
+            gas_price: U256::from_u64(2),
+            data: vec![],
+        })
+        .collect();
+    let honest = execute_block_sequential(&s0, &env, &txs).unwrap().bal;
+    execute_block_parallel(&s0, &env, &txs, &honest, 2).expect("honest BAL must pass");
+
+    let reject = |edit: &dyn Fn(&mut BlockAccessList)| {
+        let mut bal = honest.clone();
+        edit(&mut bal);
+        match execute_block_parallel(&s0, &env, &txs, &bal, 2) {
+            Err(BlockExecutionError::Validation(e)) => e,
+            other => panic!("forged BAL must fail validation, got {other:?}"),
+        }
+    };
+    let writer_slots = |bal: &mut BlockAccessList, edit: &dyn Fn(&mut Vec<SlotChanges>)| {
+        let acct = bal.accounts.iter_mut().find(|a| a.address == writer);
+        edit(&mut acct.unwrap().storage_changes);
+    };
+
+    let err = reject(&|bal| {
+        writer_slots(bal, &|slots| slots[0].changes[1].value = U256::from_u64(999));
+    });
+    assert_eq!(
+        err,
+        ParallelValidationError::MissingOrMismatchedWrite {
+            tx_index: 2,
+            address: writer,
+            field: "storage",
+            slot: Some(SlotKey::from_u64(5)),
+        }
+    );
+
+    let err = reject(&|bal| bal.accounts.retain(|a| a.address != reader));
+    assert_eq!(
+        err,
+        ParallelValidationError::UndeclaredAccountRead {
+            tx_index: 3,
+            address: reader,
+        }
+    );
+
+    let err = reject(&|bal| {
+        writer_slots(bal, &|slots| slots.push(slots[0].clone()));
+    });
+    assert!(matches!(
+        err,
+        ParallelValidationError::InvalidBalOrdering(
+            BalInvariantError::StorageSlotsNotStrictlySorted { .. }
+        )
+    ));
+
+    let err = reject(&|bal| {
+        writer_slots(bal, &|slots| slots[0].changes.reverse());
+    });
+    assert!(matches!(
+        err,
+        ParallelValidationError::InvalidBalOrdering(
+            BalInvariantError::ChangesNotStrictlySorted { .. }
+        )
+    ));
+}

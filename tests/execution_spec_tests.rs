@@ -1,11 +1,12 @@
-//! Ethereum Execution Specification Tests & Randomized Differential Test Suite.
+//! Hand-written execution tests and a randomized differential test suite.
+//! (The official Ethereum state tests are run by `tests/official_state_tests.rs`.)
 //!
 //! Covers:
 //! 1. Official Ethereum Yellow Paper MPT test vectors (`EMPTY_TRIE_ROOT`, `TrieTests`)
 //! 2. Strict canonical RLP rejection (non-canonical single byte, overlong length, leading zeros)
 //! 3. Complete EIP-7928 BAL invariants (disjoint changes/reads, non-empty SlotChanges, no phantom accounts/reads)
 //! 4. Strict invalid transaction vs. runtime REVERT distinction (nonce, base_fee, intrinsic gas, block gas limit)
-//! 5. Full EVM opcode & EIP semantics (U256 math, JUMPDEST skipping PUSH data, KECCAK256, TLOAD/TSTORE, STATICCALL, DELEGATECALL, LOG1, CREATE address)
+//! 5. Prototype EVM opcode & EIP semantics (U256 math, JUMPDEST skipping PUSH data, KECCAK256, TLOAD/TSTORE, STATICCALL, DELEGATECALL, LOG1, CREATE address)
 //! 6. Hardened JSON parser rejection tests
 //! 7. Randomized differential testing across 100 multi-tx blocks (Sequential vs Parallel MPT state root, receipts root, BAL hash, SSZ root)
 
@@ -364,7 +365,7 @@ fn distinguishes_invalid_transactions_from_runtime_reverts() {
 }
 
 // ============================================================================
-// 5. Full EVM Opcode & EIP Semantics Tests
+// 5. Prototype EVM Opcode & EIP Semantics Tests
 // ============================================================================
 
 #[test]
@@ -534,7 +535,7 @@ fn evm_semantics_u256_jumpdest_keccak_tstore_staticcall_delegatecall_logs() {
         gas_price: U256::from_u64(1),
         data: vec![],
     };
-    let seq = execute_block_sequential(&s0, &env, &[dc_tx.clone()]).unwrap();
+    let seq = execute_block_sequential(&s0, &env, std::slice::from_ref(&dc_tx)).unwrap();
     let par = execute_block_parallel(&s0, &env, &[dc_tx], &seq.bal, 2).unwrap();
     assert_eq!(seq.state_root, par.state_root);
     assert_eq!(

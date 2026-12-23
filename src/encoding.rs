@@ -88,6 +88,17 @@ fn read_be_usize(bytes: &[u8]) -> Result<usize, RlpError> {
     Ok(v)
 }
 
+/// Check that a header of `hdr_len` bytes followed by `payload_len` bytes fits in
+/// `input_len` bytes. A long-form length prefix can claim up to `usize::MAX`
+/// bytes, so the sum is computed with `checked_add`: a plain `+` would overflow
+/// (a panic in debug builds, and a wrap-around that defeats the bound in release).
+fn check_payload_fits(input_len: usize, hdr_len: usize, payload_len: usize) -> Result<(), RlpError> {
+    match hdr_len.checked_add(payload_len) {
+        Some(end) if end <= input_len => Ok(()),
+        _ => Err(RlpError::UnexpectedEof),
+    }
+}
+
 fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
     let &prefix = input.first().ok_or(RlpError::UnexpectedEof)?;
     match prefix {
@@ -112,9 +123,7 @@ fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
             if len < 56 {
                 return Err(RlpError::NonCanonicalLength);
             }
-            if 1 + ll + len > input.len() {
-                return Err(RlpError::UnexpectedEof);
-            }
+            check_payload_fits(input.len(), 1 + ll, len)?;
             Ok((false, 1 + ll, len))
         }
         0xc0..=0xf7 => {
@@ -133,9 +142,7 @@ fn rlp_decode_header(input: &[u8]) -> Result<(bool, usize, usize), RlpError> {
             if len < 56 {
                 return Err(RlpError::NonCanonicalLength);
             }
-            if 1 + ll + len > input.len() {
-                return Err(RlpError::UnexpectedEof);
-            }
+            check_payload_fits(input.len(), 1 + ll, len)?;
             Ok((true, 1 + ll, len))
         }
     }

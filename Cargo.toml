@@ -3,7 +3,7 @@ name = "parallel-rattle-evm"
 version = "0.1.0"
 edition = "2021"
 default-run = "parallel-rattle-evm"
-description = "Formally verified EIP-7928 parallel Ethereum execution engine with Rattle & AnTT proofs"
+description = "Machine-checked AnTT proof of the EIP-7928 parallel-validation method, with a prototype parallel EVM"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

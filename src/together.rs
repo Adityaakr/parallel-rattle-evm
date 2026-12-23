@@ -57,6 +57,102 @@ pub struct BlockExecutionResult {
 pub enum BlockExecutionError {
     InvalidTransaction(InvalidTransactionError),
     Validation(ParallelValidationError),
+    /// A worker thread panicked (an engine bug). The block is reported as not
+    /// executed instead of taking the whole process down.
+    WorkerPanicked { worker: &'static str, message: String },
+}
+
+type TxResults = Vec<(usize, Result<TxExecutionOutcome, InvalidTransactionError>)>;
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn join_worker<T>(
+    handle: std::thread::ScopedJoinHandle<'_, T>,
+    worker: &'static str,
+) -> Result<T, BlockExecutionError> {
+    handle
+        .join()
+        .map_err(|payload| BlockExecutionError::WorkerPanicked {
+            worker,
+            message: panic_message(payload.as_ref()),
+        })
+}
+
+/// Spawn a scoped worker with a stack large enough for nested EVM calls.
+fn spawn_evm_worker<'scope, 'env, T, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> Result<std::thread::ScopedJoinHandle<'scope, T>, BlockExecutionError>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    std::thread::Builder::new()
+        .stack_size(crate::evm::EVM_THREAD_STACK_BYTES)
+        .spawn_scoped(scope, f)
+        .map_err(|e| BlockExecutionError::WorkerPanicked {
+            worker: "thread spawn",
+            message: e.to_string(),
+        })
+}
+
+/// Execute the transactions `txs` (block access indices `1..=n`) on up to
+/// `num_threads` scoped worker threads, each against its own BAL-reconstructed
+/// pre-state. Results come back ordered by transaction position.
+fn run_tx_workers(
+    initial_state: &WorldState,
+    env: &BlockEnv,
+    txs: &[Transaction],
+    bal: &BlockAccessList,
+    num_threads: usize,
+) -> Result<Vec<Result<TxExecutionOutcome, InvalidTransactionError>>, BlockExecutionError> {
+    if txs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = num_threads.max(1).min(txs.len());
+    let chunk_size = txs.len().div_ceil(workers);
+    let parts: Vec<TxResults> = std::thread::scope(|scope| {
+        let handles: Vec<_> = txs
+            .chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base_offset = chunk_idx * chunk_size;
+                spawn_evm_worker(scope, move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (offset, tx) in chunk.iter().enumerate() {
+                        let idx = base_offset + offset;
+                        let tx_index = (idx + 1) as BlockAccessIndex;
+                        let prestate = TxPreStateView::new(initial_state, bal, tx_index);
+                        local.push((idx, execute_tx(&prestate, env, tx, tx_index)));
+                    }
+                    local
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Join every handle (even after a failure) so no panic escapes the scope.
+        let joined: Vec<_> = handles
+            .into_iter()
+            .map(|h| join_worker(h, "transaction worker"))
+            .collect();
+        joined.into_iter().collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let mut ordered: BTreeMap<usize, Result<TxExecutionOutcome, InvalidTransactionError>> =
+        BTreeMap::new();
+    for part in parts {
+        for (idx, outcome) in part {
+            ordered.insert(idx, outcome);
+        }
+    }
+    Ok(ordered.into_values().collect())
 }
 
 impl From<InvalidTransactionError> for BlockExecutionError {
@@ -444,43 +540,8 @@ pub fn execute_block_parallel(
         return Ok(build_result(final_state, Vec::new(), bal.clone()));
     }
 
-    let workers = num_threads.max(1).min(txs.len());
-    let chunk_size = txs.len().div_ceil(workers);
-
-    let chunk_results: Vec<Vec<(usize, Result<TxExecutionOutcome, InvalidTransactionError>)>> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for (chunk_idx, chunk) in txs.chunks(chunk_size).enumerate() {
-                let base_offset = chunk_idx * chunk_size;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (offset, tx) in chunk.iter().enumerate() {
-                        let idx = base_offset + offset;
-                        let tx_index = (idx + 1) as BlockAccessIndex;
-                        let prestate = TxPreStateView::new(initial_state, bal, tx_index);
-                        let outcome = execute_tx(&prestate, env, tx, tx_index);
-                        local.push((idx, outcome));
-                    }
-                    local
-                }));
-            }
-
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("parallel EVM worker panicked"))
-                .collect()
-        });
-
-    let mut ordered_map: BTreeMap<usize, Result<TxExecutionOutcome, InvalidTransactionError>> =
-        BTreeMap::new();
-    for part in chunk_results {
-        for (idx, outcome) in part {
-            ordered_map.insert(idx, outcome);
-        }
-    }
-
     let mut outcomes = Vec::with_capacity(txs.len());
-    for (_, res) in ordered_map {
+    for res in run_tx_workers(initial_state, env, txs, bal, num_threads)? {
         outcomes.push(res?);
     }
 
@@ -516,50 +577,21 @@ pub fn execute_full_block_parallel(
         .map_err(ParallelValidationError::InvalidBalOrdering)?;
 
     let (pre_trace, tx_results, post_trace) = std::thread::scope(|scope| {
-        let pre_handle = scope.spawn(|| {
+        let pre_handle = spawn_evm_worker(scope, || {
             let prestate = TxPreStateView::new(initial_state, bal, 0);
             execute_pre_execution_system_calls(&prestate, sys_ctx)
-        });
+        })?;
 
-        let post_handle = scope.spawn(|| {
+        let post_handle = spawn_evm_worker(scope, || {
             let prestate = TxPreStateView::new(initial_state, bal, post_index);
             execute_post_execution_withdrawals(&prestate, &sys_ctx.withdrawals)
-        });
+        })?;
 
-        let tx_res = if txs.is_empty() {
-            Vec::new()
-        } else {
-            let workers = num_threads.max(1).min(txs.len());
-            let chunk_size = txs.len().div_ceil(workers);
-            let mut handles = Vec::with_capacity(workers);
-            for (chunk_idx, chunk) in txs.chunks(chunk_size).enumerate() {
-                let base_offset = chunk_idx * chunk_size;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (offset, tx) in chunk.iter().enumerate() {
-                        let idx = base_offset + offset;
-                        let tx_index = (idx + 1) as BlockAccessIndex;
-                        let prestate = TxPreStateView::new(initial_state, bal, tx_index);
-                        let outcome = execute_tx(&prestate, env, tx, tx_index);
-                        local.push((idx, outcome));
-                    }
-                    local
-                }));
-            }
-            let mut ordered: BTreeMap<usize, Result<TxExecutionOutcome, InvalidTransactionError>> =
-                BTreeMap::new();
-            for h in handles {
-                for (idx, outcome) in h.join().expect("parallel EVM worker panicked") {
-                    ordered.insert(idx, outcome);
-                }
-            }
-            ordered.into_values().collect::<Vec<_>>()
-        };
-
-        let pre = pre_handle.join().expect("pre-exec worker panicked");
-        let post = post_handle.join().expect("post-exec worker panicked");
-        (pre, tx_res, post)
-    });
+        let tx_res = run_tx_workers(initial_state, env, txs, bal, num_threads);
+        let pre = join_worker(pre_handle, "pre-execution system-call worker");
+        let post = join_worker(post_handle, "post-execution withdrawal worker");
+        Ok::<_, BlockExecutionError>((pre?, tx_res?, post?))
+    })?;
 
     let mut outcomes = Vec::with_capacity(txs.len());
     for res in tx_results {
@@ -622,4 +654,33 @@ pub fn summarize_bal(bal: &BlockAccessList) -> BalStats {
 /// Encode a `Word` (`U256`) as a standard 32-byte ABI big-endian calldata argument.
 pub fn encode_u256_arg(v: impl Into<Word>) -> [u8; 32] {
     v.into().to_be_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_panic_becomes_an_error_not_a_crash() {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let res: Result<u32, BlockExecutionError> = std::thread::scope(|scope| {
+            let h = scope.spawn(|| -> u32 { panic!("boom in worker") });
+            join_worker(h, "transaction worker")
+        });
+        std::panic::set_hook(default_hook);
+        assert_eq!(
+            res,
+            Err(BlockExecutionError::WorkerPanicked {
+                worker: "transaction worker",
+                message: "boom in worker".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn healthy_worker_result_is_passed_through() {
+        let res = std::thread::scope(|scope| join_worker(scope.spawn(|| 7u32), "w"));
+        assert_eq!(res, Ok(7));
+    }
 }

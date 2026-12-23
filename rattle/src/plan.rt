@@ -1,4 +1,4 @@
-//! Verified EIP-7928 transaction pre-state reconstruction in Rattle.
+//! EIP-7928 transaction pre-state reconstruction in Rattle (contracts written, not yet checked by the Rattle compiler).
 //!
 //! Contracts target `proofs/src/Plan.antt` (`reconstruct_zero`, `reconstruct_step`).
 

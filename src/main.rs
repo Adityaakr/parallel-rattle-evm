@@ -129,7 +129,7 @@ fn compute_calldata(slot: u64, delta: u64) -> Vec<u8> {
 fn main() {
     println!("==================================================================");
     println!("  parallel-rattle-evm — EIP-7928 Parallel Ethereum Execution Demo");
-    println!("  Full U256 EVM | Real MPT State Roots | 0..n+1 Lifecycle | AnTT");
+    println!("  Prototype U256 EVM | MPT State Roots | 0..n+1 Lifecycle | AnTT");
     println!("==================================================================\n");
 
     // 1. Accesses.rs preceding-lookup sanity check
@@ -398,12 +398,33 @@ fn main() {
         });
     }
 
-    let t0 = Instant::now();
+    // Warm up once, then report the median of BENCH_RUNS timed runs per mode, so a
+    // cold first run cannot inflate the speed-up. Timings include single-threaded work
+    // (state root, BAL encoding and hashing) and depend on the machine and its load.
+    const BENCH_RUNS: usize = 7;
+    fn median_ms(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
     let bench_seq = execute_block_sequential(&bench_state, &bench_env, &bench_txs)
         .expect("benchmark sequential must succeed");
-    let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let seq_ms = median_ms(
+        (0..BENCH_RUNS)
+            .map(|_| {
+                let t0 = Instant::now();
+                let r = execute_block_sequential(&bench_state, &bench_env, &bench_txs)
+                    .expect("benchmark sequential must succeed");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(r.state_root, bench_seq.state_root);
+                ms
+            })
+            .collect(),
+    );
 
-    println!("\n[3/3] Parallel Speedup Benchmark ({tx_count} txs over 16 contested slots):");
+    println!(
+        "\n[3/3] Parallel Speedup Benchmark ({tx_count} txs over 16 contested slots, median of {BENCH_RUNS} runs):"
+    );
     println!(
         "  Sequential (1 thread)  : {:7.2} ms | MPT={}",
         seq_ms,
@@ -411,11 +432,24 @@ fn main() {
     );
 
     for threads in [2usize, 4, 8] {
-        let t1 = Instant::now();
-        let bench_par =
-            execute_block_parallel(&bench_state, &bench_env, &bench_txs, &bench_seq.bal, threads)
-                .expect("benchmark BAL is valid");
-        let par_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let mut samples = Vec::with_capacity(BENCH_RUNS);
+        let mut last = None;
+        for _ in 0..=BENCH_RUNS {
+            let t1 = Instant::now();
+            let bench_par = execute_block_parallel(
+                &bench_state,
+                &bench_env,
+                &bench_txs,
+                &bench_seq.bal,
+                threads,
+            )
+            .expect("benchmark BAL is valid");
+            samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+            last = Some(bench_par);
+        }
+        samples.remove(0); // warm-up run
+        let par_ms = median_ms(samples);
+        let bench_par = last.expect("at least one run");
         assert_eq!(bench_seq.receipts, bench_par.receipts);
         assert_eq!(bench_seq.final_state, bench_par.final_state);
         assert_eq!(bench_seq.state_root, bench_par.state_root);
@@ -426,4 +460,6 @@ fn main() {
             bench_par.state_root.short_hex()
         );
     }
+    println!("  (Timings vary with the machine and its load; on blocks of plain ETH transfers");
+    println!("   there is no speed-up, because single-threaded state-root work dominates.)");
 }

@@ -5,18 +5,26 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/verify-proofs.sh [/path/to/anthropics/rattle/antt] [path/to/antt-bin]
+#
+# Both paths may be relative to the current directory. The script fails unless the
+# checker admits exactly 70 declarations with none rejected.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANTT_DIR="${1:-${ANTT_DIR:-${REPO_ROOT}/../rattle/antt}}"
+
+EXPECTED_DECLS=70
 
 if [[ ! -d "${ANTT_DIR}/lib" ]]; then
   echo "error: could not find AnTT standard library at '${ANTT_DIR}/lib'" >&2
   echo "usage: $0 /path/to/rattle/antt [path/to/antt-binary]" >&2
   exit 2
 fi
+# The project file below lives in a temporary directory, so a relative path would
+# be resolved against that directory instead of the caller's. Make it absolute.
+ANTT_DIR="$(cd "${ANTT_DIR}" && pwd)"
 
 if [[ -n "${2:-}" ]]; then
-  ANTT_BIN="$2"
+  ANTT_BIN="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 elif [[ -x "${ANTT_DIR}/target/release/antt" ]]; then
   ANTT_BIN="${ANTT_DIR}/target/release/antt"
 elif [[ -x "${ANTT_DIR}/target/debug/antt" ]]; then
@@ -44,4 +52,17 @@ cat > "${TMP_DIR}/antt-project.json" <<EOF
 EOF
 
 echo "Checking AnTT proofs with ${ANTT_BIN} (--no-cache)..."
-"${ANTT_BIN}" check --no-cache "${TMP_DIR}/src"
+OUTPUT_FILE="${TMP_DIR}/antt-output.txt"
+set +e
+"${ANTT_BIN}" check --no-cache "${TMP_DIR}/src" 2>&1 | tee "${OUTPUT_FILE}"
+STATUS="${PIPESTATUS[0]}"
+set -e
+if [[ "${STATUS}" -ne 0 ]]; then
+  echo "error: antt check exited with status ${STATUS}" >&2
+  exit "${STATUS}"
+fi
+if ! grep -Eq "[^0-9]${EXPECTED_DECLS} declaration\(s\) admitted, 0 not" "${OUTPUT_FILE}"; then
+  echo "error: expected ${EXPECTED_DECLS} admitted declarations and none rejected" >&2
+  exit 1
+fi
+echo "OK: ${EXPECTED_DECLS}/${EXPECTED_DECLS} declarations admitted, 0 rejected."

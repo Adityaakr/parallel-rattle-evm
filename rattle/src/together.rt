@@ -1,4 +1,4 @@
-//! Verified EIP-7928 parallel validation path in Rattle (`rattle/src/together.rt`).
+//! EIP-7928 parallel validation path in Rattle (contracts written, not yet checked by the Rattle compiler).
 //!
 //! Mirrors the machine-checked executable validation theorems in `proofs/src/Validation.antt`:
 //! - `is_strictly_sorted`: checks strict ascending `block_access_index` ordering

@@ -1,10 +1,11 @@
-//! Standalone verified x86-64 Linux ELF binary entrypoint for `parallel-rattle-evm`.
+//! Entry point for the experimental x86-64 Linux ELF build of `parallel-rattle-evm`.
+//! Not yet compiled: these contracts have never been checked by the Rattle compiler.
 //!
-//! Exercises the complete verified EIP-7928 pipeline:
+//! Exercises the EIP-7928 lookup and validation steps on one fixed 3-entry change list:
 //! - `together::is_strictly_sorted` (rejects unsorted BALs)
 //! - `accesses::latest_preceding` (O(log n) binary search)
 //! - `plan::reconstruct_slot` (pre-state reconstruction across indices 0..n+1)
-//! - `together::validate_block_slot_writes` (full write soundness & completeness check)
+//! - `together::validate_block_slot_writes` (write soundness & completeness check)
 
 #![targets("x86_64-linux")]
 #![never_panics]

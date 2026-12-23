@@ -34,7 +34,7 @@
   <rect x="12" y="12" width="1156" height="316" rx="14" fill="url(#dots2)"/>
 
   <rect x="28" y="20" width="540" height="36" rx="10" fill="#ede9fe" stroke="#1e1e1e" stroke-width="2"/>
-  <text x="44" y="45" class="title">Machine-Checked AnTT Proof Chain (57/57 Admitted)</text>
+  <text x="44" y="45" class="title">Machine-Checked AnTT Proof Chain (70/70 Admitted)</text>
   <rect x="936" y="22" width="216" height="32" rx="9" fill="#d1fae5" stroke="#047857" stroke-width="2"/>
   <text x="1044" y="43" text-anchor="middle" class="mono" style="fill:#047857;">0 holes · 0 axioms · --no-cache</text>
 
@@ -111,7 +111,7 @@
   <rect x="1020" y="138" width="136" height="110" rx="15" fill="#1e1e1e" fill-opacity="0.14"/>
   <rect x="1016" y="134" width="136" height="110" rx="15" fill="#d1fae5" stroke="#047857" stroke-width="3"/>
   <text x="1084" y="172" text-anchor="middle" class="seal">★ Q.E.D.</text>
-  <text x="1084" y="196" text-anchor="middle" class="mono" style="fill:#047857;">57 / 57 admitted</text>
-  <text x="1084" y="216" text-anchor="middle" class="mono-m">checked in ~0.50s</text>
+  <text x="1084" y="196" text-anchor="middle" class="mono" style="fill:#047857;">70 / 70 admitted</text>
+  <text x="1084" y="216" text-anchor="middle" class="mono-m">incl. Validation (13)</text>
   <text x="1084" y="232" text-anchor="middle" class="mono-m">Par ≡ Seq</text>
 </svg>

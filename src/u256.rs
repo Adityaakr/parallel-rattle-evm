@@ -4,6 +4,9 @@
 //! Stored as four little-endian `u64` limbs: `limbs[0]` is least significant,
 //! `limbs[3]` is most significant.
 
+// Limb loops index several arrays in lockstep; explicit indices read clearer here.
+#![allow(clippy::needless_range_loop)]
+
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, BitAnd, BitOr, BitXor, Not, Sub};

@@ -1,16 +1,22 @@
-//! Deterministic Ethereum EVM executor with exact EIP-7928 access tracking.
+//! Prototype Ethereum EVM executor with exact EIP-7928 access tracking.
 //!
-//! Features full 256-bit `U256` execution semantics:
-//! - Strict separation of **intrinsic transaction validity** (`Err(InvalidTransactionError)`,
-//!   invalidating the block) vs **runtime execution reverts** (`Ok` with `receipt.success = false`)
-//! - EIP-2028 calldata intrinsic gas & EIP-1559 base fee / priority fee accounting
-//! - EIP-2929 warm/cold storage & account access gas accounting
-//! - EIP-1153 transient storage (`TLOAD`/`TSTORE`, tx-scoped & reverted on `REVERT`)
-//! - EIP-3855 `PUSH0` + `PUSH1..PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, 1024 stack limit
-//! - Byte-addressed EVM memory (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`) with quadratic gas
+//! This is a **prototype subset** of the EVM, written to exercise the EIP-7928
+//! parallel-validation pipeline. It is not a complete or consensus-correct EVM:
+//! several Cancun opcodes, all precompiles, gas refunds and some gas rules are
+//! missing (see `docs/audit.md` and the README's "Known limits"). What it does have:
+//!
+//! - 256-bit `U256` arithmetic, comparison, bitwise and shift opcodes
+//! - Separation of **intrinsic transaction validity** (`Err(InvalidTransactionError)`,
+//!   invalidating the block) from **runtime failures** (`Ok` with `receipt.success = false`)
+//! - EIP-2028 calldata intrinsic gas and EIP-1559-style base fee / priority fee accounting
+//! - EIP-2929 warm/cold storage and account access costs (warm sets are not reverted)
+//! - EIP-1153 transient storage (`TLOAD`/`TSTORE`, transaction-scoped, reverted on failure)
+//! - `PUSH0`..`PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, 1024-item stack limit
+//! - Byte-addressed memory (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`) with quadratic gas
 //! - `KECCAK256`, `LOG0..LOG4`, `CALL`, `DELEGATECALL`, `STATICCALL` (with write protection)
-//! - Yellow Paper `CREATE` address derivation (`keccak256(rlp([sender, nonce]))[12..32]`)
-//! - Real `JUMPDEST` validity analysis (skipping `PUSH1..PUSH32` immediate data bytes)
+//! - Contract creation by transaction only (no `CREATE`/`CREATE2` opcodes), with the
+//!   Yellow Paper address formula `keccak256(rlp([sender, nonce]))[12..32]`
+//! - `JUMPDEST` analysis that skips `PUSH1..PUSH32` immediate bytes
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,7 +174,16 @@ const COLD_ACCOUNT_ACCESS_GAS: u64 = 2_600;
 const SSTORE_SET_GAS: u64 = 20_000;
 const SSTORE_RESET_GAS: u64 = 2_900;
 const MAX_STACK_DEPTH: usize = 1024;
+/// Nested-call limit. Ethereum allows 1024; this prototype stops at 64 because each
+/// nested frame is a native recursion of `run_frame` (see `EVM_THREAD_STACK_BYTES`).
 const MAX_CALL_DEPTH: usize = 64;
+
+/// Stack size for any thread that runs [`execute_tx`]. Unoptimised (debug) builds use
+/// roughly 50 KiB of native stack per nested EVM call, so `MAX_CALL_DEPTH` frames need
+/// about 3 MiB, more than the 2 MiB that `std::thread::spawn` gives by default. A stack
+/// overflow aborts the process, so the parallel executor and the web server spawn their
+/// threads with this size.
+pub const EVM_THREAD_STACK_BYTES: usize = 16 << 20;
 
 /// Compute EIP-2028 intrinsic gas for a transaction.
 pub fn intrinsic_gas(tx: &Transaction) -> u64 {
@@ -200,14 +215,25 @@ pub fn create_address(sender: Address, nonce: u64) -> Address {
     Address(addr)
 }
 
+/// One undo record: the value a staged map held for a key before a write.
+///
+/// `None` means the key was absent (so undoing removes it again).
+enum JournalEntry {
+    Balance(Address, Option<Word>),
+    Nonce(Address, Option<u64>),
+    Code(Address, Option<Vec<u8>>),
+    Storage((Address, SlotKey), Option<Word>),
+    Transient((Address, SlotKey), Option<Word>),
+}
+
 /// Snapshot of revertible state inside a transaction or nested sub-call.
-#[derive(Clone)]
+///
+/// Taking a snapshot is O(1): it records the journal and log lengths. Reverting
+/// undoes only the writes made since then. (An earlier version cloned every staged
+/// map on every CALL, which made a block of nested calls quadratic in its writes.)
+#[derive(Clone, Copy)]
 struct OverlaySnapshot {
-    staged_balances: BTreeMap<Address, Word>,
-    staged_nonces: BTreeMap<Address, u64>,
-    staged_code: BTreeMap<Address, Vec<u8>>,
-    staged_storage: BTreeMap<(Address, SlotKey), Word>,
-    transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    journal_len: usize,
     logs_len: usize,
 }
 
@@ -220,6 +246,7 @@ struct TxOverlay<'a, S: StateReader> {
     staged_code: BTreeMap<Address, Vec<u8>>,
     staged_storage: BTreeMap<(Address, SlotKey), Word>,
     transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    journal: Vec<JournalEntry>,
     warm_accounts: BTreeSet<Address>,
     warm_slots: BTreeSet<(Address, SlotKey)>,
     logs: Vec<Log>,
@@ -235,6 +262,7 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
             staged_code: BTreeMap::new(),
             staged_storage: BTreeMap::new(),
             transient_storage: BTreeMap::new(),
+            journal: Vec::new(),
             warm_accounts: BTreeSet::new(),
             warm_slots: BTreeSet::new(),
             logs: Vec::new(),
@@ -243,21 +271,34 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
 
     fn snapshot(&self) -> OverlaySnapshot {
         OverlaySnapshot {
-            staged_balances: self.staged_balances.clone(),
-            staged_nonces: self.staged_nonces.clone(),
-            staged_code: self.staged_code.clone(),
-            staged_storage: self.staged_storage.clone(),
-            transient_storage: self.transient_storage.clone(),
+            journal_len: self.journal.len(),
             logs_len: self.logs.len(),
         }
     }
 
     fn revert_to(&mut self, snap: OverlaySnapshot) {
-        self.staged_balances = snap.staged_balances;
-        self.staged_nonces = snap.staged_nonces;
-        self.staged_code = snap.staged_code;
-        self.staged_storage = snap.staged_storage;
-        self.transient_storage = snap.transient_storage;
+        fn restore<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, prev: Option<V>) {
+            match prev {
+                Some(v) => {
+                    map.insert(key, v);
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+        while self.journal.len() > snap.journal_len {
+            match self.journal.pop() {
+                Some(JournalEntry::Balance(k, prev)) => restore(&mut self.staged_balances, k, prev),
+                Some(JournalEntry::Nonce(k, prev)) => restore(&mut self.staged_nonces, k, prev),
+                Some(JournalEntry::Code(k, prev)) => restore(&mut self.staged_code, k, prev),
+                Some(JournalEntry::Storage(k, prev)) => restore(&mut self.staged_storage, k, prev),
+                Some(JournalEntry::Transient(k, prev)) => {
+                    restore(&mut self.transient_storage, k, prev)
+                }
+                None => break,
+            }
+        }
         self.logs.truncate(snap.logs_len);
     }
 
@@ -312,23 +353,32 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
 
     fn write_balance(&mut self, addr: Address, val: Word) {
         self.trace.accounts_read.insert(addr);
-        self.staged_balances.insert(addr, val);
+        let prev = self.staged_balances.insert(addr, val);
+        self.journal.push(JournalEntry::Balance(addr, prev));
     }
 
     fn write_nonce(&mut self, addr: Address, val: u64) {
         self.trace.accounts_read.insert(addr);
-        self.staged_nonces.insert(addr, val);
+        let prev = self.staged_nonces.insert(addr, val);
+        self.journal.push(JournalEntry::Nonce(addr, prev));
     }
 
     fn write_code(&mut self, addr: Address, code: Vec<u8>) {
         self.trace.accounts_read.insert(addr);
-        self.staged_code.insert(addr, code);
+        let prev = self.staged_code.insert(addr, code);
+        self.journal.push(JournalEntry::Code(addr, prev));
     }
 
     fn write_storage(&mut self, addr: Address, slot: SlotKey, val: Word) {
         self.trace.accounts_read.insert(addr);
         self.trace.storage_reads.insert((addr, slot));
-        self.staged_storage.insert((addr, slot), val);
+        let prev = self.staged_storage.insert((addr, slot), val);
+        self.journal.push(JournalEntry::Storage((addr, slot), prev));
+    }
+
+    fn write_transient(&mut self, addr: Address, slot: SlotKey, val: Word) {
+        let prev = self.transient_storage.insert((addr, slot), val);
+        self.journal.push(JournalEntry::Transient((addr, slot), prev));
     }
 
     fn into_trace_and_logs(mut self) -> (TxAccessTrace, Vec<Log>) {
@@ -382,23 +432,36 @@ fn memory_cost_words(words: u64) -> u64 {
         .saturating_add(words.saturating_mul(words) / 512)
 }
 
-fn ensure_memory(mem: &mut Vec<u8>, offset: usize, size: usize) -> Option<u64> {
+/// Gas cost and resulting length, in bytes, of growing memory from `mem_len` to cover
+/// `size` bytes at `offset`. Allocates nothing: the caller charges the cost before resizing.
+/// Returns `None` past the cap of 4 MiB per call frame, which bounds hostile inputs.
+fn memory_expansion(mem_len: usize, offset: usize, size: usize) -> Option<(u64, usize)> {
     if size == 0 {
-        return Some(0);
+        return Some((0, mem_len));
     }
     let end = offset.checked_add(size)?;
-    // Cap per-call memory at 4 MiB to keep fuzz/hostile tests safe.
     if end > 4 * 1024 * 1024 {
         return None;
     }
-    let old_words = (mem.len() as u64).div_ceil(32);
-    let new_words = (end as u64).div_ceil(32);
-    if new_words > old_words {
-        let cost = memory_cost_words(new_words).saturating_sub(memory_cost_words(old_words));
-        mem.resize((new_words as usize) * 32, 0);
-        Some(cost)
+    let old_words = (mem_len as u64).div_ceil(32);
+    let new_words = (end as u64).div_ceil(32).max(old_words);
+    let cost = memory_cost_words(new_words) - memory_cost_words(old_words);
+    Some((cost, new_words as usize * 32))
+}
+
+/// Convert an `(offset, size)` stack pair to a memory range.
+///
+/// A zero-length access never touches memory, so its offset may be any 256-bit value;
+/// it becomes the empty range at 0. Returns `None` if a non-empty range does not fit in
+/// `usize`. Solidity emits zero-length accesses routinely, e.g. `to.call{value: v}("")`
+/// passes `argsOffset = 0x80, argsSize = 0` with empty memory.
+fn mem_range(offset: Word, size: Word) -> Option<(usize, usize)> {
+    if size.is_zero() {
+        Some((0, 0))
+    } else if offset.fits_usize() && size.fits_usize() {
+        Some((offset.as_usize(), size.as_usize()))
     } else {
-        Some(0)
+        None
     }
 }
 
@@ -423,6 +486,9 @@ struct FrameResult {
 
 /// Execute a single Ethereum transaction deterministically against any `StateReader`.
 ///
+/// Run it on a thread with at least [`EVM_THREAD_STACK_BYTES`] of stack (the main
+/// thread's 8 MiB is also enough): deeply nested calls recurse natively.
+///
 /// Returns `Err(InvalidTransactionError)` if intrinsic transaction validation fails
 /// (nonce mismatch, `gas_price < base_fee`, `gas_limit < intrinsic_gas`, or insufficient
 /// balance). Runtime failures (`REVERT`, OOG, invalid opcode/jump) return `Ok` with
@@ -441,6 +507,9 @@ pub fn execute_tx<S: StateReader>(
     }
 
     let sender_nonce = overlay.read_nonce(tx.sender);
+    if sender_nonce == u64::MAX {
+        return Err(InvalidTransactionError::NonceMaxValue { tx_index });
+    }
     if tx.nonce != sender_nonce {
         return Err(InvalidTransactionError::NonceMismatch {
             tx_index,
@@ -667,10 +736,20 @@ fn run_frame<S: StateReader>(
 
     macro_rules! mem_expand {
         ($off:expr, $len:expr) => {
-            match ensure_memory(&mut memory, $off, $len) {
-                Some(cost) => {
+            match memory_expansion(memory.len(), $off, $len) {
+                Some((cost, new_len)) => {
                     charge!(cost);
+                    memory.resize(new_len, 0);
                 }
+                None => fail_oog!(),
+            }
+        };
+    }
+
+    macro_rules! mem_range {
+        ($offset:expr, $size:expr) => {
+            match mem_range($offset, $size) {
+                Some(range) => range,
                 None => fail_oog!(),
             }
         };
@@ -856,10 +935,7 @@ fn run_frame<S: StateReader>(
             op::KECCAK256 => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 let words = (len as u64).div_ceil(32);
                 charge!(30u64.saturating_add(6u64.saturating_mul(words)));
                 mem_expand!(off, len);
@@ -894,9 +970,9 @@ fn run_frame<S: StateReader>(
                 let mut word = [0u8; 32];
                 if off_u.fits_usize() {
                     let off = off_u.as_usize();
-                    for i in 0..32 {
+                    for (i, w) in word.iter_mut().enumerate() {
                         if let Some(&b) = frame.calldata.get(off.saturating_add(i)) {
-                            word[i] = b;
+                            *w = b;
                         }
                     }
                 }
@@ -910,10 +986,7 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, len) = (dest.as_usize(), size.as_usize());
+                let (d, len) = mem_range!(dest, size);
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
                 let s = if src.fits_usize() {
@@ -933,10 +1006,7 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, len) = (dest.as_usize(), size.as_usize());
+                let (d, len) = mem_range!(dest, size);
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
                 let s = if src.fits_usize() {
@@ -967,11 +1037,9 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !src.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, s, len) = (dest.as_usize(), src.as_usize(), size.as_usize());
-                if s.saturating_add(len) > last_returndata.len() {
+                let (d, len) = mem_range!(dest, size);
+                let s = src.as_usize();
+                if !src.fits_usize() || s.saturating_add(len) > last_returndata.len() {
                     fail_err!("returndatacopy out of bounds");
                 }
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
@@ -1104,7 +1172,7 @@ fn run_frame<S: StateReader>(
                 charge!(100);
                 let slot = SlotKey::from_u256(pop!());
                 let val = pop!();
-                overlay.transient_storage.insert((frame.address, slot), val);
+                overlay.write_transient(frame.address, slot, val);
             }
             op::JUMP => {
                 charge!(8);
@@ -1185,10 +1253,7 @@ fn run_frame<S: StateReader>(
                 for _ in 0..topic_count {
                     topics.push(Hash256(pop!().to_be_bytes()));
                 }
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 charge!(
                     375u64
                         .saturating_add(375u64.saturating_mul(topic_count as u64))
@@ -1217,19 +1282,8 @@ fn run_frame<S: StateReader>(
                 if opcode == op::CALL && frame.is_static && !call_value.is_zero() {
                     fail_err!("value transfer in static call");
                 }
-                if !args_off.fits_usize()
-                    || !args_size.fits_usize()
-                    || !ret_off.fits_usize()
-                    || !ret_size.fits_usize()
-                {
-                    fail_oog!();
-                }
-                let (ao, al, ro, rl) = (
-                    args_off.as_usize(),
-                    args_size.as_usize(),
-                    ret_off.as_usize(),
-                    ret_size.as_usize(),
-                );
+                let (ao, al) = mem_range!(args_off, args_size);
+                let (ro, rl) = mem_range!(ret_off, ret_size);
                 let access_cost = overlay.warm_account_cost(target);
                 charge!(access_cost);
                 mem_expand!(ao, al);
@@ -1250,7 +1304,6 @@ fn run_frame<S: StateReader>(
                     continue;
                 }
 
-                let sub_args = memory[ao..ao + al].to_vec();
                 let snap = overlay.snapshot();
 
                 if opcode == op::CALL && !call_value.is_zero() {
@@ -1292,7 +1345,7 @@ fn run_frame<S: StateReader>(
                             } else {
                                 call_value
                             },
-                            calldata: &sub_args,
+                            calldata: &memory[ao..ao + al],
                             code: target_code,
                             gas_limit: sub_gas,
                             is_static: frame.is_static || opcode == op::STATICCALL,
@@ -1318,10 +1371,7 @@ fn run_frame<S: StateReader>(
             op::RETURN => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 mem_expand!(off, len);
                 return FrameResult {
                     success: true,
@@ -1333,10 +1383,7 @@ fn run_frame<S: StateReader>(
             op::REVERT => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 mem_expand!(off, len);
                 return FrameResult {
                     success: false,
