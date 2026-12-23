@@ -26,6 +26,7 @@ This audit follows an independent review of the repository (December 2026) that 
 | E4 | High | EVM | Each call copied the whole state overlay: a 10M-gas block took 24 s | Fixed |
 | E5 | Medium | Executor | Deep call recursion can overflow a worker's stack (debug builds) and abort the process | Fixed |
 | E6 | Low | EVM | Nonce `2^64 - 1` overflowed | Fixed |
+| E7 | High | EVM | Memory was allocated before its gas was charged, and call arguments were copied for free: cheap calls could force gigabytes of memory writes | Fixed |
 | C1 | Correctness | Receipts | Receipts root left out the logs bloom, so it never matched Ethereum's | Fixed |
 | C2 | Correctness | JSON | Non-ASCII strings were mangled; `\u`, `\b`, `\f` escapes rejected | Fixed |
 | W1 | High | HTTP | `Access-Control-Allow-Origin: *` on every response | Fixed |
@@ -91,6 +92,20 @@ Each nested call is a native recursion of `run_frame`. In debug builds a frame u
 A sender with nonce `2^64 - 1` made `nonce + 1` overflow (a panic in debug builds, a wrap to 0 in release).
 **Fix:** such a transaction is invalid (`InvalidTransactionError::NonceMaxValue`), as in EIP-2681.
 **Test:** `nonce_at_u64_max_is_an_invalid_transaction`.
+
+### E7. Memory work not paid for by gas (High, denial of service)
+
+Two paths let a cheap call cause megabytes of memory writes. `ensure_memory` allocated and zeroed up to 4 MiB before its gas was charged, so a callee given 100 gas could trigger the allocation and then run out of gas. The `CALL` family also copied its whole argument range on every call, although the caller pays for that memory only once. A loop of such calls is a valid transaction.
+
+**Fix:** `evm::memory_expansion` only computes the cost and the new length; the interpreter charges the cost and then resizes. Call arguments are borrowed from the caller's memory instead of copied. Results and gas are unchanged.
+**Measured** (release build, same machine, one 40M-gas transaction):
+
+| Loop of 100-gas calls | Before | After |
+|---|---:|---:|
+| Callee cannot afford a 4 MiB expansion | 5,794 ms | 19 ms |
+| 3 MiB of arguments per call | 7,314 ms | 13 ms |
+
+**Test:** `cheap_calls_cannot_force_megabytes_of_memory_work`.
 
 ### C1. Receipts root without the logs bloom (Correctness)
 
@@ -176,6 +191,7 @@ These are outside the scope of this audit's fixes and are listed in the README's
 
 - The EVM is incomplete: missing opcodes and precompiles, several gas rules wrong, call depth 64, no signature checks. It must not be used on real blocks.
 - A transaction's gas limit is not checked against the block's remaining gas before execution, and EIP-2929 warm sets are not rolled back when a call fails.
+- Contract code is copied on every `EXTCODESIZE`, `EXTCODEHASH` and call, hashed again on every `EXTCODEHASH`, and scanned for jump destinations on every call, for 100 gas once the account is warm. The cost grows with the size of the target's code.
 - Four EIP-7928 rules are not followed (fee recipient at zero tip, out-of-gas `SSTORE`, list size limit, EIP-7002/7251 calls), so BAL hashes could differ from other clients'.
 - The 100-block differential test runs the same EVM on both sides; it checks the parallel machinery, not the EVM.
 - The proofs trust AnTT's kernel and its `nat` native extension and have not been re-checked with AnTT's second, proved kernel. The Rattle sources have never been compiled.

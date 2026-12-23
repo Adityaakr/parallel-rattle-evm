@@ -202,6 +202,63 @@ fn non_empty_or_out_of_bounds_ranges_at_huge_offsets_still_fail() {
     }
 }
 
+/// Gas must bound the work a call can cause. Each case makes over 100,000 cheap
+/// calls that would touch megabytes each if memory were allocated before its gas is
+/// charged, or if arguments were copied on every call. With work bounded by gas, 40M gas
+/// takes milliseconds; the limit leaves room for slow, busy machines.
+#[test]
+fn cheap_calls_cannot_force_megabytes_of_memory_work() {
+    let alice = Address::from_u64(1);
+    let caller = Address::from_u64(0xa);
+    let callee = Address::from_u64(0xb);
+    // mload(0x3fffe0): costs far more than the 100 gas the callee is given.
+    let unaffordable = vec![op::PUSH1 + 2, 0x3f, 0xff, 0xe0, op::MLOAD];
+    // mstore8(0x2fffff, 0): pays once for 3 MiB of memory in the caller.
+    let expand = vec![op::PUSH0, op::PUSH1 + 2, 0x2f, 0xff, 0xff, op::MSTORE8];
+    for (name, setup, args_size, callee_code) in [
+        ("unaffordable expansion", vec![], 0u8, unaffordable),
+        ("large arguments", expand, 0x30, vec![op::STOP]),
+    ] {
+        // do { staticcall(100, callee, 0, args_size << 16, 0, 0) } while gas() > 5000
+        let mut code: Vec<u8> = setup;
+        let loop_start = code.len() as u8;
+        code.extend([op::JUMPDEST, op::PUSH0, op::PUSH0]);
+        code.extend([op::PUSH1 + 2, args_size, 0, 0, op::PUSH0]);
+        code.extend([op::PUSH1, 0x0b, op::PUSH1, 100, op::STATICCALL, op::POP]);
+        code.extend([op::PUSH1 + 1, 0x13, 0x88, op::GAS, op::GT]);
+        code.extend([op::PUSH1, loop_start, op::JUMPI, op::STOP]);
+
+        let mut state = WorldState::new();
+        state.set_balance(alice, 1_000_000_000u64);
+        for (address, code) in [(caller, code), (callee, callee_code)] {
+            state.set_account(
+                address,
+                AccountState {
+                    nonce: 1,
+                    code,
+                    ..Default::default()
+                },
+            );
+        }
+        let tx = Transaction {
+            sender: alice,
+            to: Some(caller),
+            value: U256::ZERO,
+            nonce: 0,
+            gas_limit: 40_000_000,
+            gas_price: U256::ONE,
+            data: vec![],
+        };
+        let env = BlockEnv::new(1, Address::from_u64(9), 1u64);
+        let start = std::time::Instant::now();
+        let out = execute_tx(&state, &env, &tx, 1).unwrap();
+        let elapsed = start.elapsed();
+        assert!(out.receipt.success, "{name}: {:?}", out.receipt.revert_reason);
+        assert!(out.receipt.gas_used > 39_990_000, "{name}");
+        assert!(elapsed.as_secs() < 3, "{name} took {elapsed:?}");
+    }
+}
+
 /// Review bug: a long-form RLP length prefix close to `usize::MAX` overflowed
 /// `1 + ll + len` (a panic in debug builds, a wrapped bounds check in release).
 #[test]

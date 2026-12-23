@@ -416,7 +416,7 @@ The test fails if any case panics or if the subset's pass count drops below its 
 
 ### Other tests
 
-- **`tests/regression_tests.rs`**: one test per bug fixed in the December 2026 review (zero-length memory crash, RLP length overflow, receipts bloom against go-ethereum vectors, reverted sub-calls, call-depth stack use, nonce overflow, a random-input fuzz of the RLP decoder).
+- **`tests/regression_tests.rs`**: one test per bug fixed in the December 2026 review (zero-length memory crash, RLP length overflow, receipts bloom against go-ethereum vectors, reverted sub-calls, memory work done before gas is charged, call-depth stack use, nonce overflow, a random-input fuzz of the RLP decoder).
 - **`tests/equivalence_tests.rs`** and **`tests/execution_spec_tests.rs`**: hash vectors, official trie vectors, canonical RLP/SSZ, the binary search against its linear spec, the 3-phase lifecycle, every BAL attack, and a 100-block differential test of sequential against parallel execution. That differential test uses a fixed seed and the same EVM on both sides, so it checks the parallel machinery, not the EVM.
 
 ---
@@ -451,7 +451,7 @@ The EVM is a prototype written to exercise the parallel-validation pipeline. Do 
 - **No signature checks:** the sender is taken as given.
 - **Legacy transactions only.** EIP-1559 fees are approximated by a single effective gas price; access-list and blob transactions are not modelled. A transaction's gas limit is not checked against the block's remaining gas before execution, only the cumulative gas after.
 - **EIP-7928 details not followed:** the fee recipient is not listed when the tip is zero; a storage write that runs out of gas before the access is still listed; the BAL size limit (`gas_limit / 2000` items) is not enforced; EIP-7002 and EIP-7251 end-of-block requests are missing. Each of these would give a different BAL hash from other clients.
-- **Performance:** the state root is rebuilt from every account each block, and BAL encoding and hashing are single-threaded.
+- **Performance:** the state root is rebuilt from every account each block, and BAL encoding and hashing are single-threaded. Contract code is not cached: `EXTCODEHASH` copies and hashes the target's whole code each time, `EXTCODESIZE` copies it, and the `CALL` family copies it and scans it for jump destinations, all for 100 gas once the account is warm. A block that repeats these against a large contract is slow for its gas.
 - **Proof scope:** see [what is and is not proved](#what-is-and-is-not-proved). The Rattle build is [not demonstrated](#experimental-rattle--x86-64-elf).
 
 ### Possible next steps

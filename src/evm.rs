@@ -432,24 +432,21 @@ fn memory_cost_words(words: u64) -> u64 {
         .saturating_add(words.saturating_mul(words) / 512)
 }
 
-fn ensure_memory(mem: &mut Vec<u8>, offset: usize, size: usize) -> Option<u64> {
+/// Gas cost and resulting length, in bytes, of growing memory from `mem_len` to cover
+/// `size` bytes at `offset`. Allocates nothing: the caller charges the cost before resizing.
+/// Returns `None` past the cap of 4 MiB per call frame, which bounds hostile inputs.
+fn memory_expansion(mem_len: usize, offset: usize, size: usize) -> Option<(u64, usize)> {
     if size == 0 {
-        return Some(0);
+        return Some((0, mem_len));
     }
     let end = offset.checked_add(size)?;
-    // Cap per-call memory at 4 MiB to keep fuzz/hostile tests safe.
     if end > 4 * 1024 * 1024 {
         return None;
     }
-    let old_words = (mem.len() as u64).div_ceil(32);
-    let new_words = (end as u64).div_ceil(32);
-    if new_words > old_words {
-        let cost = memory_cost_words(new_words).saturating_sub(memory_cost_words(old_words));
-        mem.resize((new_words as usize) * 32, 0);
-        Some(cost)
-    } else {
-        Some(0)
-    }
+    let old_words = (mem_len as u64).div_ceil(32);
+    let new_words = (end as u64).div_ceil(32).max(old_words);
+    let cost = memory_cost_words(new_words) - memory_cost_words(old_words);
+    Some((cost, new_words as usize * 32))
 }
 
 /// Convert an `(offset, size)` stack pair to a memory range.
@@ -739,9 +736,10 @@ fn run_frame<S: StateReader>(
 
     macro_rules! mem_expand {
         ($off:expr, $len:expr) => {
-            match ensure_memory(&mut memory, $off, $len) {
-                Some(cost) => {
+            match memory_expansion(memory.len(), $off, $len) {
+                Some((cost, new_len)) => {
                     charge!(cost);
+                    memory.resize(new_len, 0);
                 }
                 None => fail_oog!(),
             }
@@ -1306,7 +1304,6 @@ fn run_frame<S: StateReader>(
                     continue;
                 }
 
-                let sub_args = memory[ao..ao + al].to_vec();
                 let snap = overlay.snapshot();
 
                 if opcode == op::CALL && !call_value.is_zero() {
@@ -1348,7 +1345,7 @@ fn run_frame<S: StateReader>(
                             } else {
                                 call_value
                             },
-                            calldata: &sub_args,
+                            calldata: &memory[ao..ao + al],
                             code: target_code,
                             gas_limit: sub_gas,
                             is_static: frame.is_static || opcode == op::STATICCALL,
