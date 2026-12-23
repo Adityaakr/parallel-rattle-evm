@@ -7,12 +7,12 @@ set -euo pipefail
 #   ./scripts/verify-proofs.sh [/path/to/anthropics/rattle/antt] [path/to/antt-bin]
 #
 # Both paths may be relative to the current directory. The script fails unless the
-# checker admits exactly EXPECTED_DECLS declarations (default 70) with none rejected.
+# checker admits exactly 70 declarations with none rejected.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANTT_DIR="${1:-${ANTT_DIR:-${REPO_ROOT}/../rattle/antt}}"
 
-EXPECTED_DECLS="${EXPECTED_DECLS:-70}"
+EXPECTED_DECLS=70
 
 if [[ ! -d "${ANTT_DIR}/lib" ]]; then
   echo "error: could not find AnTT standard library at '${ANTT_DIR}/lib'" >&2
@@ -62,7 +62,7 @@ if [[ "${STATUS}" -ne 0 ]]; then
   exit "${STATUS}"
 fi
 if ! grep -Eq "[^0-9]${EXPECTED_DECLS} declaration\(s\) admitted, 0 not" "${OUTPUT_FILE}"; then
-  echo "error: expected ${EXPECTED_DECLS} admitted declarations and none rejected (set EXPECTED_DECLS to change)" >&2
+  echo "error: expected ${EXPECTED_DECLS} admitted declarations and none rejected" >&2
   exit 1
 fi
 echo "OK: ${EXPECTED_DECLS}/${EXPECTED_DECLS} declarations admitted, 0 rejected."

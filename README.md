@@ -89,12 +89,12 @@ Note what **`m`** is: not the number of transactions in the block (`N`), but the
 
 ### Rough comparison
 
-The step counts are exact; the nanosecond figures are order-of-magnitude estimates for an L1-resident search, not measurements.
+The check counts are worst cases (amortized for the cursor); the nanosecond figures are order-of-magnitude estimates for an L1-resident search, not measurements.
 
 | Slot contention in block | `O(m)` linear scan | `O(log m)` binary search (`latest_preceding_entry`) | `O(1)` amortized cursor (`PrecedingCursor`) | `O(1)` dense prefix array |
 |---|---:|---:|---:|---:|
 | **Typical slot** (`m = 1`) | 1 check | **1 check** (~2 ns) | **1 check** | 1 load (wastes `O(N)` RAM) |
-| **Moderate ERC-20 slot** (`m = 8`) | up to 8 checks | **3 checks** (~7 ns) | **~1 check amort.** | 1 load (wastes `O(N)` RAM) |
+| **Moderate ERC-20 slot** (`m = 8`) | up to 8 checks | **4 checks** (~7 ns) | **~1 check amort.** | 1 load (wastes `O(N)` RAM) |
 | **Hot AMM slot** (`m = 50`) | up to 50 checks | **6 checks** (~15 ns) | **~1 check amort.** | 1 load |
 | **Extreme spam slot** (`m = 500`) | up to 500 checks | **9 checks** (~25 ns) | **~1 check amort.** | 1 load |
 | **Preprocessing before workers start** | `O(1)` | **`O(1)`** | **`O(1)`** | `O(K · N)` serial stall |
@@ -364,7 +364,7 @@ This is the **intended** pipeline. It has **not been run**: building the Rattle 
 
 ## Adversarial Attack Matrix
 
-Every attack below has an automated test in [`tests/equivalence_tests.rs`](tests/equivalence_tests.rs) or [`tests/execution_spec_tests.rs`](tests/execution_spec_tests.rs), and can be triggered in the web demo:
+Every attack below has an automated test in [`tests/equivalence_tests.rs`](tests/equivalence_tests.rs) or [`tests/execution_spec_tests.rs`](tests/execution_spec_tests.rs). The web demo lets you trigger six of them: a flipped value under the honest header, a forged storage value, a forged withdrawal, a phantom write, unsorted accounts and a dropped account.
 
 | Attack | Caught by | Error |
 |---|---|---|
@@ -381,7 +381,7 @@ Every attack below has an automated test in [`tests/equivalence_tests.rs`](tests
 
 [`tests/official_state_tests.rs`](tests/official_state_tests.rs) runs the **official Ethereum state tests** (Cancun fork) against the prototype EVM. For each case it executes the transaction and compares the resulting **state root** and **logs hash** with the expected values. A subset of [`ethereum/legacytests`](https://github.com/ethereum/legacytests) is vendored, unmodified, under [`tests/fixtures/legacytests/`](tests/fixtures/legacytests/) (MIT licence, source commit recorded there). The subset mixes areas the engine handles well with areas it does not, so the rate is not cherry-picked.
 
-**Vendored subset: 1,006 of 2,111 cases pass (47.7%).** 54 cases use transaction types the engine does not model (blob or access-list transactions) and are skipped. No case panics.
+**Vendored subset: 1,008 of 2,111 cases pass (47.7%).** 54 cases use transaction types the engine does not model (blob or access-list transactions) and are skipped. No case panics.
 
 | Group | Cases run | Pass | Rate |
 |---|---:|---:|---:|
@@ -393,7 +393,7 @@ Every attack below has an automated test in [`tests/equivalence_tests.rs`](tests
 | `stExample` | 34 | 33 | 97.1% |
 | `stChainId`, `stSLoadTest` | 3 | 3 | 100% |
 | `stShift` | 42 | 27 | 64.3% |
-| `stRevertTest` | 271 | 124 | 45.8% |
+| `stRevertTest` | 271 | 126 | 46.5% |
 | `stSelfBalance` | 42 | 18 | 42.9% |
 | `stTransactionTest` | 211 | 64 | 30.3% |
 | `stSStoreTest` | 475 | 86 | 18.1% |
@@ -401,7 +401,7 @@ Every attack below has an automated test in [`tests/equivalence_tests.rs`](tests
 | `stCallCodes` | 86 | 10 | 11.6% |
 | `stLogTests` | 46 | 0 | 0% |
 
-**Full Cancun `GeneralStateTests` suite: 5,682 of 13,499 cases pass (42.1%)**, with 1,949 cases skipped as not modelled, `stTimeConsuming` and `VMTests/vmPerformance` left out, and no panics. Measured 24 December 2026 at `ethereum/legacytests` commit `1f581b8`. To reproduce:
+**Full Cancun `GeneralStateTests` suite: 5,688 of 13,499 cases pass (42.1%)**, with 1,949 cases skipped as not modelled, `stTimeConsuming` and `VMTests/vmPerformance` left out, and no panics. Measured 24 December 2026 at `ethereum/legacytests` commit `1f581b8`. To reproduce:
 
 ```bash
 git clone --filter=blob:none --sparse https://github.com/ethereum/legacytests.git ../legacytests
@@ -446,7 +446,7 @@ The EVM is a prototype written to exercise the parallel-validation pipeline. Do 
 
 - **Missing opcodes:** `EXTCODECOPY`, `BLOCKHASH`, `PREVRANDAO`, `BLOBHASH`, `BLOBBASEFEE`, `MCOPY`, `CREATE`, `CALLCODE`, `CREATE2`, `SELFDESTRUCT` (and `CLZ`). Contracts cannot deploy contracts; only contract-creation transactions can.
 - **No precompiles.** Calls to precompile addresses act like calls to empty accounts.
-- **Gas is wrong in several places:** no refunds (EIP-3529), no value-transfer or new-account call costs, simplified `SSTORE` pricing (EIP-2200/2929 net metering), no EIP-7623 calldata floor, warm sets not reverted on a failed call, and a per-transaction memory cap of 4 MiB.
+- **Gas is wrong in several places:** no refunds (EIP-3529), no value-transfer or new-account call costs, simplified `SSTORE` pricing (EIP-2200/2929 net metering), no EIP-7623 calldata floor, warm sets not reverted on a failed call, and a memory cap of 4 MiB per call frame.
 - **Call depth stops at 64**, not 1,024.
 - **No signature checks:** the sender is taken as given.
 - **Legacy transactions only.** EIP-1559 fees are approximated by a single effective gas price; access-list and blob transactions are not modelled. A transaction's gas limit is not checked against the block's remaining gas before execution, only the cumulative gas after.

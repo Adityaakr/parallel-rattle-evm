@@ -46,8 +46,8 @@ This audit follows an independent review of the repository (December 2026) that 
 
 `KECCAK256`, `LOG0`–`LOG4`, the argument range of the `CALL` family, `RETURN`, `REVERT` and `RETURNDATACOPY` sliced memory as `memory[offset..offset + len]` even when `len` was 0. The EVM allows any offset when the length is 0, and compiled contracts produce such ranges: the review's Solidity-shaped `to.call{value: 1}("")` was one. Slicing past the end of memory panicked and took down the whole block (the review counted 22 crashes in the official tests).
 
-**Fix:** `evm::mem_slice` returns an empty slice for length 0 without touching memory, and every affected opcode uses it; `RETURNDATACOPY` skips the copy when the length is 0.
-**Tests:** `solidity_style_eth_transfer_does_not_panic`, `zero_length_memory_ranges_at_huge_offsets_do_not_panic` (eight opcodes). The official tests now run 13,499 cases with 0 panics.
+**Fix:** `evm::mem_range` converts every (offset, length) pair before use. Length 0 becomes the empty range at 0 whatever the 256-bit offset is, and a non-empty range that does not fit runs out of gas. `RETURNDATACOPY` still checks its source offset when the length is 0.
+**Tests:** `solidity_style_eth_transfer_does_not_panic`, `zero_length_memory_ranges_at_huge_offsets_do_not_panic` (eight opcodes, offsets up to `2^256 - 1`), `non_empty_or_out_of_bounds_ranges_at_huge_offsets_still_fail`. The official tests now run 13,499 cases with 0 panics.
 
 ### E2. RLP length prefix overflow (High)
 
@@ -157,7 +157,7 @@ All four runs of the public workflow had failed. `scripts/verify-proofs.sh` copi
 
 ### R2. Overstated claims (Medium)
 
-The README, badges, diagrams, `Cargo.toml` and comments said "full U256 EVM", "official Ethereum spec tests", "verified Linux ELF", "mathematically impossible", showed a 7.33x speed-up, and gave the proof count as 57 in some places and 70 in others. In fact the EVM is a prototype (42.1% of the official Cancun state tests), the "official" tests were hand-written, the ELF has never been built, the proofs cover the method rather than the code, and the measured speed-up is about 2.8x at best on a compute-heavy workload.
+The README, badges, diagrams, `Cargo.toml` and comments said "full U256 EVM", "official Ethereum spec tests", "verified Linux ELF", "mathematically impossible", showed a 7.33x speed-up, and gave the proof count as 57 in some places and 70 in others. In fact the EVM is a prototype (42.1% of the official Cancun state tests), the "official" tests were hand-written, the ELF has never been built, the proofs cover the method rather than the code, and the measured speed-up is a median of about 2.8x on 8 threads (range 1.9x to 3.9x) on a compute-heavy workload.
 **Fix:** every claim now says what is true and how it was measured; see the README's status table and known limits.
 
 ### R3. Licence files (Low)

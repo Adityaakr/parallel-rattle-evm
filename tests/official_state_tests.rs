@@ -36,7 +36,7 @@ use parallel_rattle_evm::u256::U256;
 
 /// Regression floor: the number of cases that passed when this floor was last raised.
 /// Raise it when the EVM improves; never lower it to hide a regression.
-const MIN_PASSING: usize = 1006;
+const MIN_PASSING: usize = 1008;
 
 /// Every case in the vendored subset must be accounted for (pass, fail or skip).
 const EXPECTED_CASES: usize = 2165;

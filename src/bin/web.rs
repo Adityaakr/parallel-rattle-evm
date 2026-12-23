@@ -266,7 +266,7 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
             );
         }
         ("POST", "/api/run-block") | ("POST", "/api/benchmark") => {
-            let Some(_slot) = SlotGuard::try_acquire(&HEAVY_JOBS, MAX_HEAVY_JOBS) else {
+            let Some(slot) = SlotGuard::try_acquire(&HEAVY_JOBS, MAX_HEAVY_JOBS) else {
                 return send_json_error(
                     &mut stream,
                     "429 Too Many Requests",
@@ -278,6 +278,7 @@ fn handle_client(mut stream: TcpStream, cfg: Arc<ServerConfig>) {
             } else {
                 handle_benchmark(body)
             };
+            drop(slot);
             match result {
                 Ok(json) => {
                     send_response(&mut stream, "200 OK", "application/json", json.as_bytes())

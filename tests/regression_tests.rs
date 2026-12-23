@@ -66,108 +66,139 @@ fn solidity_style_eth_transfer_does_not_panic() {
 }
 
 /// Every opcode that takes a (offset, length) memory range must accept a
-/// zero length at an offset far past the end of memory, without expanding it.
+/// zero length at an offset far past the end of memory, up to 2^256 - 1, without expanding it.
 #[test]
 fn zero_length_memory_ranges_at_huge_offsets_do_not_panic() {
-    let far = |code: &mut Vec<u8>| code.extend([op::PUSH1 + 3, 0x00, 0x10, 0x00, 0x00]); // PUSH4 0x00100000
-    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
-        (
-            "KECCAK256",
-            {
-                let mut c = vec![op::PUSH0];
-                far(&mut c);
-                c.extend([op::KECCAK256, op::STOP]);
-                c
-            },
-            true,
-        ),
-        (
-            "LOG0",
-            {
-                let mut c = vec![op::PUSH0];
-                far(&mut c);
-                c.extend([op::LOG0, op::STOP]);
-                c
-            },
-            true,
-        ),
-        (
-            "RETURN",
-            {
-                let mut c = vec![op::PUSH0];
-                far(&mut c);
-                c.push(op::RETURN);
-                c
-            },
-            true,
-        ),
-        (
-            "REVERT",
-            {
-                let mut c = vec![op::PUSH0];
-                far(&mut c);
-                c.push(op::REVERT);
-                c
-            },
-            false,
-        ),
-        (
-            "CALLDATACOPY",
-            {
-                let mut c = vec![op::PUSH0, op::PUSH0];
-                far(&mut c);
-                c.extend([op::CALLDATACOPY, op::STOP]);
-                c
-            },
-            true,
-        ),
-        (
-            "CODECOPY",
-            {
-                let mut c = vec![op::PUSH0, op::PUSH0];
-                far(&mut c);
-                c.extend([op::CODECOPY, op::STOP]);
-                c
-            },
-            true,
-        ),
-        (
-            "RETURNDATACOPY",
-            {
-                let mut c = vec![op::PUSH0, op::PUSH0];
-                far(&mut c);
-                c.extend([op::RETURNDATACOPY, op::STOP]);
-                c
-            },
-            true,
-        ),
-        (
-            "STATICCALL args+ret",
-            {
-                // staticcall(gas, 0xd00d, far, 0, far, 0)
-                let mut c = vec![op::PUSH0];
-                far(&mut c);
-                c.push(op::PUSH0);
-                far(&mut c);
-                c.extend([op::PUSH1 + 1, 0xd0, 0x0d, op::GAS, op::STATICCALL, op::STOP]);
-                c
-            },
-            true,
-        ),
-    ];
-    for (name, code, expect_success) in cases {
+    let push4 = vec![op::PUSH1 + 3, 0x00, 0x10, 0x00, 0x00];
+    let mut push32_max = vec![op::PUSH32];
+    push32_max.extend([0xff; 32]);
+    for push_offset in [push4, push32_max] {
+        let far = |code: &mut Vec<u8>| code.extend(&push_offset);
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            (
+                "KECCAK256",
+                {
+                    let mut c = vec![op::PUSH0];
+                    far(&mut c);
+                    c.extend([op::KECCAK256, op::STOP]);
+                    c
+                },
+                true,
+            ),
+            (
+                "LOG0",
+                {
+                    let mut c = vec![op::PUSH0];
+                    far(&mut c);
+                    c.extend([op::LOG0, op::STOP]);
+                    c
+                },
+                true,
+            ),
+            (
+                "RETURN",
+                {
+                    let mut c = vec![op::PUSH0];
+                    far(&mut c);
+                    c.push(op::RETURN);
+                    c
+                },
+                true,
+            ),
+            (
+                "REVERT",
+                {
+                    let mut c = vec![op::PUSH0];
+                    far(&mut c);
+                    c.push(op::REVERT);
+                    c
+                },
+                false,
+            ),
+            (
+                "CALLDATACOPY",
+                {
+                    let mut c = vec![op::PUSH0, op::PUSH0];
+                    far(&mut c);
+                    c.extend([op::CALLDATACOPY, op::STOP]);
+                    c
+                },
+                true,
+            ),
+            (
+                "CODECOPY",
+                {
+                    let mut c = vec![op::PUSH0, op::PUSH0];
+                    far(&mut c);
+                    c.extend([op::CODECOPY, op::STOP]);
+                    c
+                },
+                true,
+            ),
+            (
+                "RETURNDATACOPY",
+                {
+                    let mut c = vec![op::PUSH0, op::PUSH0];
+                    far(&mut c);
+                    c.extend([op::RETURNDATACOPY, op::STOP]);
+                    c
+                },
+                true,
+            ),
+            (
+                "STATICCALL args+ret",
+                {
+                    // staticcall(gas, 0xd00d, far, 0, far, 0)
+                    let mut c = vec![op::PUSH0];
+                    far(&mut c);
+                    c.push(op::PUSH0);
+                    far(&mut c);
+                    c.extend([op::PUSH1 + 1, 0xd0, 0x0d, op::GAS, op::STATICCALL, op::STOP]);
+                    c
+                },
+                true,
+            ),
+        ];
+        for (name, code, expect_success) in cases {
+            let out = call_contract(code, 200_000);
+            assert_eq!(
+                out.receipt.success, expect_success,
+                "{name} at {push_offset:02x?}: {:?}",
+                out.receipt.revert_reason
+            );
+            // A zero-length access must not be charged for memory expansion.
+            assert!(
+                out.receipt.gas_used < 21_000 + 3_000,
+                "{name} at {push_offset:02x?} charged {} gas",
+                out.receipt.gas_used
+            );
+        }
+    }
+}
+
+/// The zero-length rule must not excuse other bad ranges: a non-empty range at
+/// 2^256 - 1 runs out of gas, and EIP-211 makes RETURNDATACOPY fail when its source
+/// is past the end of the return data even if the length is 0.
+#[test]
+fn non_empty_or_out_of_bounds_ranges_at_huge_offsets_still_fail() {
+    let mut max = vec![op::PUSH32];
+    max.extend([0xff; 32]);
+    let keccak = [&[op::PUSH1, 1], &max[..], &[op::KECCAK256, op::STOP]].concat();
+    let huge_size = [&max[..], &[op::PUSH0, op::KECCAK256, op::STOP]].concat();
+    let returndata = [
+        &[op::PUSH0],
+        &max[..],
+        &[op::PUSH0, op::RETURNDATACOPY, op::STOP],
+    ]
+    .concat();
+    for (name, code) in [
+        ("KECCAK256 offset", keccak),
+        ("KECCAK256 size", huge_size),
+        ("RETURNDATACOPY source", returndata),
+    ] {
         let out = call_contract(code, 200_000);
-        assert_eq!(
-            out.receipt.success, expect_success,
-            "{name}: {:?}",
-            out.receipt.revert_reason
-        );
-        // A zero-length access must not be charged for memory expansion.
-        assert!(
-            out.receipt.gas_used < 21_000 + 3_000,
-            "{name} charged {} gas",
-            out.receipt.gas_used
-        );
+        assert!(!out.receipt.success, "{name}");
+        assert_eq!(out.receipt.gas_used, 200_000, "{name}");
     }
 }
 
@@ -285,8 +316,13 @@ fn reverted_subcall_undoes_only_its_own_writes() {
     let alice = Address::from_u64(1);
     let outer = Address::from_u64(0xa);
     let inner = Address::from_u64(0xb);
-    // inner: sstore(1, 0x22); tstore(1, 0x33); revert(0, 0)
+    // inner: if calldatasize() == 0 { sstore(1, 0x22); tstore(1, 0x33); revert(0, 0) }
+    //        return tload(1) + 0x44
     let inner_code = vec![
+        op::CALLDATASIZE,
+        op::PUSH1,
+        17,
+        op::JUMPI,
         op::PUSH1,
         0x22,
         op::PUSH1,
@@ -300,8 +336,22 @@ fn reverted_subcall_undoes_only_its_own_writes() {
         op::PUSH0,
         op::PUSH0,
         op::REVERT,
+        op::JUMPDEST,
+        op::PUSH1,
+        1,
+        op::TLOAD,
+        op::PUSH1,
+        0x44,
+        op::ADD,
+        op::PUSH0,
+        op::MSTORE,
+        op::PUSH1,
+        32,
+        op::PUSH0,
+        op::RETURN,
     ];
     // outer: sstore(1, 0x11); call(gas, inner, 0, 0, 0, 0, 0); sstore(2, success)
+    //        call(gas, inner, 0, 0, 1, 0, 32); sstore(3, mload(0))
     let outer_code = vec![
         op::PUSH1,
         0x11,
@@ -319,6 +369,23 @@ fn reverted_subcall_undoes_only_its_own_writes() {
         op::CALL,
         op::PUSH1,
         2,
+        op::SSTORE,
+        op::PUSH1,
+        32,
+        op::PUSH0,
+        op::PUSH1,
+        1,
+        op::PUSH0,
+        op::PUSH0,
+        op::PUSH1,
+        0x0b,
+        op::GAS,
+        op::CALL,
+        op::POP,
+        op::PUSH0,
+        op::MLOAD,
+        op::PUSH1,
+        3,
         op::SSTORE,
         op::STOP,
     ];
@@ -367,6 +434,11 @@ fn reverted_subcall_undoes_only_its_own_writes() {
         w.get(&(outer, SlotKey::from_u64(2))),
         None,
         "CALL must return 0 (stored as no-op)"
+    );
+    assert_eq!(
+        w.get(&(outer, SlotKey::from_u64(3))),
+        Some(&U256::from_u64(0x44)),
+        "EIP-1153: the reverted TSTORE must read back as 0"
     );
     assert!(
         w.keys().all(|(a, _)| *a != inner),

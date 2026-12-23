@@ -452,18 +452,19 @@ fn ensure_memory(mem: &mut Vec<u8>, offset: usize, size: usize) -> Option<u64> {
     }
 }
 
-/// Borrow `len` bytes of memory at `offset`.
+/// Convert an `(offset, size)` stack pair to a memory range.
 ///
-/// A zero-length access never touches memory (and never expands it), so its
-/// offset may point anywhere, including far past the end. Solidity emits such
-/// accesses routinely, e.g. `to.call{value: v}("")` passes `argsOffset = 0x80,
-/// argsSize = 0` with empty memory. Callers must have run `ensure_memory` for
-/// non-zero lengths first.
-fn mem_slice(memory: &[u8], offset: usize, len: usize) -> &[u8] {
-    if len == 0 {
-        &[]
+/// A zero-length access never touches memory, so its offset may be any 256-bit value;
+/// it becomes the empty range at 0. Returns `None` if a non-empty range does not fit in
+/// `usize`. Solidity emits zero-length accesses routinely, e.g. `to.call{value: v}("")`
+/// passes `argsOffset = 0x80, argsSize = 0` with empty memory.
+fn mem_range(offset: Word, size: Word) -> Option<(usize, usize)> {
+    if size.is_zero() {
+        Some((0, 0))
+    } else if offset.fits_usize() && size.fits_usize() {
+        Some((offset.as_usize(), size.as_usize()))
     } else {
-        &memory[offset..offset + len]
+        None
     }
 }
 
@@ -747,6 +748,15 @@ fn run_frame<S: StateReader>(
         };
     }
 
+    macro_rules! mem_range {
+        ($offset:expr, $size:expr) => {
+            match mem_range($offset, $size) {
+                Some(range) => range,
+                None => fail_oog!(),
+            }
+        };
+    }
+
     while pc < frame.code.len() {
         let cur_pc = pc;
         let opcode = frame.code[pc];
@@ -927,14 +937,11 @@ fn run_frame<S: StateReader>(
             op::KECCAK256 => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 let words = (len as u64).div_ceil(32);
                 charge!(30u64.saturating_add(6u64.saturating_mul(words)));
                 mem_expand!(off, len);
-                let h = keccak256(mem_slice(&memory, off, len));
+                let h = keccak256(&memory[off..off + len]);
                 push!(U256::from_be_bytes(h.0));
             }
             op::ADDRESS => {
@@ -981,10 +988,7 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, len) = (dest.as_usize(), size.as_usize());
+                let (d, len) = mem_range!(dest, size);
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
                 let s = if src.fits_usize() {
@@ -1004,10 +1008,7 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, len) = (dest.as_usize(), size.as_usize());
+                let (d, len) = mem_range!(dest, size);
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
                 let s = if src.fits_usize() {
@@ -1038,18 +1039,14 @@ fn run_frame<S: StateReader>(
                 let dest = pop!();
                 let src = pop!();
                 let size = pop!();
-                if !dest.fits_usize() || !src.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (d, s, len) = (dest.as_usize(), src.as_usize(), size.as_usize());
-                if s.saturating_add(len) > last_returndata.len() {
+                let (d, len) = mem_range!(dest, size);
+                let s = src.as_usize();
+                if !src.fits_usize() || s.saturating_add(len) > last_returndata.len() {
                     fail_err!("returndatacopy out of bounds");
                 }
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
-                if len > 0 {
-                    memory[d..d + len].copy_from_slice(&last_returndata[s..s + len]);
-                }
+                memory[d..d + len].copy_from_slice(&last_returndata[s..s + len]);
             }
             op::EXTCODEHASH => {
                 let addr = Address::from_u256(pop!());
@@ -1258,10 +1255,7 @@ fn run_frame<S: StateReader>(
                 for _ in 0..topic_count {
                     topics.push(Hash256(pop!().to_be_bytes()));
                 }
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 charge!(
                     375u64
                         .saturating_add(375u64.saturating_mul(topic_count as u64))
@@ -1271,7 +1265,7 @@ fn run_frame<S: StateReader>(
                 overlay.logs.push(Log {
                     address: frame.address,
                     topics,
-                    data: mem_slice(&memory, off, len).to_vec(),
+                    data: memory[off..off + len].to_vec(),
                 });
             }
             op::CALL | op::DELEGATECALL | op::STATICCALL => {
@@ -1290,19 +1284,8 @@ fn run_frame<S: StateReader>(
                 if opcode == op::CALL && frame.is_static && !call_value.is_zero() {
                     fail_err!("value transfer in static call");
                 }
-                if !args_off.fits_usize()
-                    || !args_size.fits_usize()
-                    || !ret_off.fits_usize()
-                    || !ret_size.fits_usize()
-                {
-                    fail_oog!();
-                }
-                let (ao, al, ro, rl) = (
-                    args_off.as_usize(),
-                    args_size.as_usize(),
-                    ret_off.as_usize(),
-                    ret_size.as_usize(),
-                );
+                let (ao, al) = mem_range!(args_off, args_size);
+                let (ro, rl) = mem_range!(ret_off, ret_size);
                 let access_cost = overlay.warm_account_cost(target);
                 charge!(access_cost);
                 mem_expand!(ao, al);
@@ -1323,7 +1306,7 @@ fn run_frame<S: StateReader>(
                     continue;
                 }
 
-                let sub_args = mem_slice(&memory, ao, al).to_vec();
+                let sub_args = memory[ao..ao + al].to_vec();
                 let snap = overlay.snapshot();
 
                 if opcode == op::CALL && !call_value.is_zero() {
@@ -1391,30 +1374,24 @@ fn run_frame<S: StateReader>(
             op::RETURN => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 mem_expand!(off, len);
                 return FrameResult {
                     success: true,
                     gas_used,
-                    return_data: mem_slice(&memory, off, len).to_vec(),
+                    return_data: memory[off..off + len].to_vec(),
                     revert_reason: None,
                 };
             }
             op::REVERT => {
                 let offset = pop!();
                 let size = pop!();
-                if !offset.fits_usize() || !size.fits_usize() {
-                    fail_oog!();
-                }
-                let (off, len) = (offset.as_usize(), size.as_usize());
+                let (off, len) = mem_range!(offset, size);
                 mem_expand!(off, len);
                 return FrameResult {
                     success: false,
                     gas_used,
-                    return_data: mem_slice(&memory, off, len).to_vec(),
+                    return_data: memory[off..off + len].to_vec(),
                     revert_reason: Some("execution reverted".to_string()),
                 };
             }

@@ -771,7 +771,7 @@
         <span id="proof-status" class="stamp">Ready — click Run above</span>
       </div>
       <pre class="notebook" id="proof-output">Waiting for live verification run...
-Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarations from scratch (~0.5s).</pre>
+Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarations from scratch (about 2 s).</pre>
     </div>
   </section>
 
@@ -1120,7 +1120,15 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
   bindRange('bench-slots', 'bench-slots-val');
   bindRange('bench-rounds', 'bench-rounds-val');
 
+  let blockRunning = false;
+  let blockRerun = false;
+
   async function runBlock() {
+    if (blockRunning) {
+      blockRerun = true;
+      return;
+    }
+    blockRunning = true;
     const btn = document.getElementById('run-block-btn');
     btn.disabled = true;
     try {
@@ -1142,6 +1150,7 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario, attack, threads, query_tx })
       });
+      if (blockRerun) return;
       lastBlockData = data;
 
       const vBox = document.getElementById('verdict-box');
@@ -1243,6 +1252,11 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
       document.getElementById('verdict-sub').textContent = err.message;
     } finally {
       btn.disabled = false;
+      blockRunning = false;
+      if (blockRerun) {
+        blockRerun = false;
+        runBlock();
+      }
     }
   }
 
