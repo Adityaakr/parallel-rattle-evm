@@ -163,7 +163,7 @@ fn slot_num(slot: SlotKey) -> u64 {
 /// Returns `Err((status, json_body))` on malformed JSON or unknown parameters.
 pub fn handle_run_block(body: &str) -> Result<String, (&'static str, String)> {
     let parsed = if body.trim().is_empty() {
-        parse_json("{}").unwrap()
+        crate::json::JsonValue::Object(Default::default())
     } else {
         parse_json(body).map_err(|e| {
             (
@@ -445,7 +445,7 @@ pub fn handle_run_block(body: &str) -> Result<String, (&'static str, String)> {
     } else {
         execute_block_sequential(&initial_state, &env, &txs)
     }
-    .expect("preset scenario must be valid");
+    .map_err(|e| internal_error(&format!("preset scenario failed: {}", format_block_error(&e))))?;
     let seq_us = t_seq.elapsed().as_micros();
 
     let rlp_roundtrip_ok = decode_bal_rlp(&encode_bal_rlp(&seq.bal))
@@ -710,9 +710,20 @@ pub fn handle_run_block(body: &str) -> Result<String, (&'static str, String)> {
     ))
 }
 
+/// A `500` response for a failure that indicates an engine bug, not bad input.
+fn internal_error(msg: &str) -> (&'static str, String) {
+    (
+        "500 Internal Server Error",
+        format!("{{\"error\":{}}}", json_escape(msg)),
+    )
+}
+
 fn format_block_error(err: &BlockExecutionError) -> String {
     match err {
         BlockExecutionError::InvalidTransaction(e) => format!("InvalidTransaction: {:?}", e),
+        BlockExecutionError::WorkerPanicked { worker, message } => {
+            format!("WorkerPanicked: {} panicked: {}", worker, message)
+        }
         BlockExecutionError::Validation(v) => match v {
             ParallelValidationError::BalHashMismatch { expected, computed } => format!(
                 "BalHashMismatch: header expected {}, computed {}",
@@ -765,7 +776,7 @@ fn format_block_error(err: &BlockExecutionError) -> String {
 /// Strictly parse & run the multi-thread throughput benchmark.
 pub fn handle_benchmark(body: &str) -> Result<String, (&'static str, String)> {
     let parsed = if body.trim().is_empty() {
-        parse_json("{}").unwrap()
+        crate::json::JsonValue::Object(Default::default())
     } else {
         parse_json(body).map_err(|e| {
             (
@@ -844,7 +855,8 @@ pub fn handle_benchmark(body: &str) -> Result<String, (&'static str, String)> {
     }
 
     let t0 = Instant::now();
-    let seq = execute_block_sequential(&state, &env, &txs).expect("benchmark sequential valid");
+    let seq = execute_block_sequential(&state, &env, &txs)
+        .map_err(|e| internal_error(&format!("benchmark failed: {}", format_block_error(&e))))?;
     let seq_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let seq_root = seq.state_root.short_hex();
 
@@ -855,7 +867,7 @@ pub fn handle_benchmark(body: &str) -> Result<String, (&'static str, String)> {
         }
         let t1 = Instant::now();
         let par = execute_block_parallel(&state, &env, &txs, &seq.bal, *threads)
-            .expect("benchmark BAL must be valid");
+            .map_err(|e| internal_error(&format!("benchmark failed: {}", format_block_error(&e))))?;
         let par_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let matched = par.final_state == seq.final_state
             && par.receipts == seq.receipts

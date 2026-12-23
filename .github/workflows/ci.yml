@@ -1,4 +1,4 @@
-name: CI — Rust Engine, Ethereum Spec Tests & AnTT Formal Proofs
+name: CI
 
 on:
   push:
@@ -8,52 +8,80 @@ on:
   workflow_dispatch:
     inputs:
       build_rattle_elf:
-        description: "Also bootstrap Rattle & compile verified x86-64 Linux ELF (long build)"
+        description: "Also try the experimental Rattle x86-64 ELF build (long, never yet run to completion)"
         required: false
         default: "false"
 
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The anthropics/rattle commit whose AnTT checker the proofs are checked with.
+  RATTLE_REV: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+
 jobs:
-  rust-engine:
-    name: Rust EIP-7928 Engine, MPT & 100-Block Differential Tests
+  rust:
+    name: Rust (clippy, tests, official Ethereum state tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run all 13 tests (MPT vectors, canonical RLP/SSZ, EVM opcodes, 0..n+1 lifecycle, 100-block differential fuzz)
-        run: cargo test --verbose
-      - name: Run full 3-phase CLI demo & benchmark
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          components: clippy
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests (unit, regression, equivalence, official state-test subset)
+        run: cargo test
+      - name: Official Ethereum state tests (print the pass-rate table)
+        run: cargo test --release --test official_state_tests -- --nocapture
+      - name: CLI demo and benchmark
         run: cargo run --release
-      - name: Build hardened Excalidraw web server binary
+      - name: Build the local web demo server
         run: cargo build --release --bin web
 
   antt-proofs:
-    name: Machine-Check AnTT Proofs (70/70, --no-cache)
+    name: AnTT proofs (70/70, --no-cache)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - name: Shallow clone anthropics/rattle (AnTT proof checker)
-        run: git clone --depth 1 https://github.com/anthropics/rattle.git ../rattle
-      - name: Build AnTT proof checker
+      - name: Fetch anthropics/rattle at the pinned commit
+        run: |
+          git init -q ../rattle
+          git -C ../rattle fetch -q --depth 1 https://github.com/anthropics/rattle.git "$RATTLE_REV"
+          git -C ../rattle checkout -q --detach FETCH_HEAD
+      - name: Cache the AnTT build
+        uses: actions/cache@v4
+        with:
+          path: ../rattle/antt/target
+          key: antt-${{ runner.os }}-${{ env.RATTLE_REV }}
+      - name: Build the AnTT proof checker
         working-directory: ../rattle/antt
         run: cargo build -p antt
-      - name: Verify all 70 AnTT declarations (0 holes, 0 axioms, --no-cache)
+      - name: Check all 70 declarations (0 holes, 0 axioms, no cache)
         run: ./scripts/verify-proofs.sh ../rattle/antt
 
   rattle-x86-elf:
-    name: Reproduce Verified x86-64 Linux ELF (Rattle + Bazel)
+    name: Experimental Rattle x86-64 ELF build (manual only)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_rattle_elf == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
-      - name: Clone anthropics/rattle & install Bazelisk
+      - name: Fetch anthropics/rattle and install Bazelisk
         run: |
-          git clone --depth 1 https://github.com/anthropics/rattle.git ../rattle
+          git init -q ../rattle
+          git -C ../rattle fetch -q --depth 1 https://github.com/anthropics/rattle.git "$RATTLE_REV"
+          git -C ../rattle checkout -q --detach FETCH_HEAD
           curl -fsSL -o /usr/local/bin/bazel https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
           chmod +x /usr/local/bin/bazel
-      - name: Bootstrap Rattle compiler (x86-64 Linux)
+      - name: Bootstrap the Rattle compiler (x86-64 Linux)
         working-directory: ../rattle/rattle
         run: ./bootstrap.sh
-      - name: Build & execute verified x86-64 Linux ELF binary
+      - name: Build and run the Rattle ELF
         run: ./scripts/build-rattle-elf.sh ../rattle

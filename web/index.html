@@ -716,7 +716,7 @@
         <span>📊 Multi-Core Speedup <span class="marker-green">Scratchpad</span></span>
       </div>
       <p style="margin-top:0; color:var(--ink-soft);">
-        Even when hundreds of transactions fight over the <strong>same 16 storage slots</strong>, EIP-7928 lets every thread reconstruct its own pre-state via <code>accesses.rs</code> and run completely in parallel — then validates the whole block!
+        Even when hundreds of transactions fight over the <strong>same 16 storage slots</strong>, EIP-7928 lets every thread reconstruct its own pre-state via <code>accesses.rs</code> and run in parallel, then validates the whole block.
       </p>
       <div class="controls">
         <div>
@@ -758,6 +758,7 @@
       </div>
       <p style="margin-top:0; color:var(--ink-soft);">
         Zero holes, zero axioms, zero cache trust. Click the button above to invoke the real <strong>AnTT kernel</strong> from <code>anthropics/rattle</code> on your machine and stamp every theorem node live.
+        The theorems prove the <em>validation method</em>: for any deterministic transaction executor, a block whose access list passes the checks gives the same result in parallel as in sequence. They do not prove this repository's Rust code or its prototype EVM correct.
       </p>
       <div class="canvas-frame">
         <svg id="proof-dag-svg" class="excali" viewBox="0 0 1100 295" xmlns="http://www.w3.org/2000/svg"></svg>
@@ -811,6 +812,18 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
   let lastBlockData = null;
   let selectedSlotKey = null;
   let proofState = 'idle'; // idle | running | ok | err
+
+  // Escape text before it goes into an innerHTML template.
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // Fetch JSON and turn a non-2xx answer into an Error carrying the server's message.
+  async function fetchJson(url, options) {
+    const res = await fetch(url, options);
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON body */ }
+    if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    return data;
+  }
 
   // Theme toggle (Light Paper <-> Dark Chalkboard)
   const themeBtn = document.getElementById('theme-toggle');
@@ -1086,11 +1099,11 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
     document.getElementById('bsearch-box').innerHTML = `
       <div class="bsearch-trace">
         <div style="font-weight:700; margin-bottom:6px;">
-          🔎 Binary Search Trace — ${acctLabel} · Slot ${sc.slot} @ query t=${queryTx}
+          🔎 Binary Search Trace — ${esc(acctLabel)} · Slot ${esc(sc.slot)} @ query t=${esc(queryTx)}
         </div>
-        ${steps.map((s, idx) => `<div>step ${idx + 1}: ${s}</div>`).join('')}
+        ${steps.map((s, idx) => `<div>step ${idx + 1}: ${esc(s)}</div>`).join('')}
         <div style="margin-top:6px; padding-top:6px; border-top:1px dashed var(--ink); font-weight:700;">
-          ⇒ ${resultStr}
+          ⇒ ${esc(resultStr)}
         </div>
       </div>
     `;
@@ -1124,12 +1137,11 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
       }
       const query_tx = Number(queryInput.value);
 
-      const res = await fetch('/api/run-block', {
+      const data = await fetchJson('/api/run-block', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario, attack, threads, query_tx })
       });
-      const data = await res.json();
       lastBlockData = data;
 
       const vBox = document.getElementById('verdict-box');
@@ -1178,9 +1190,9 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
           <td><span class="stamp ${r.success ? 'ok' : 'revert'}">${r.success ? 'OK' : 'REVERT'}</span></td>
           <td class="mono">${r.gas_used.toLocaleString()}</td>
           <td>
-            <div>${r.description}</div>
-            ${r.revert_reason ? `<div class="mono" style="font-size:11.5px; color:var(--yellow-stroke)">reason: ${r.revert_reason}</div>` : ''}
-            ${r.return_val ? `<div class="muted mono" style="font-size:11.5px">return: ${r.return_val}</div>` : ''}
+            <div>${esc(r.description)}</div>
+            ${r.revert_reason ? `<div class="mono" style="font-size:11.5px; color:var(--yellow-stroke)">reason: ${esc(r.revert_reason)}</div>` : ''}
+            ${r.return_val ? `<div class="muted mono" style="font-size:11.5px">return: ${esc(r.return_val)}</div>` : ''}
           </td>
         </tr>
       `).join('');
@@ -1189,23 +1201,23 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
       const flatSlots = [];
       document.getElementById('bal-inspector').innerHTML = storageAccounts.map(acct => `
         <div style="margin-bottom:12px;">
-          <div style="font-family:var(--title-hand); font-size:21px; font-weight:700; margin-bottom:6px;">${acct.label}</div>
+          <div style="font-family:var(--title-hand); font-size:21px; font-weight:700; margin-bottom:6px;">${esc(acct.label)}</div>
           ${acct.storage_changes.map(sc => {
             const key = `${acct.address}:${sc.slot}`;
             flatSlots.push({ key, label: acct.label, sc });
             const isSelected = selectedSlotKey === key || (!selectedSlotKey && flatSlots.length === 1);
             if (isSelected) selectedSlotKey = key;
             return `
-              <div class="slot-box ${isSelected ? 'active-slot' : ''}" data-slot-key="${key}">
+              <div class="slot-box ${isSelected ? 'active-slot' : ''}" data-slot-key="${esc(key)}">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                  <span class="mono" style="font-size:13px;"><strong>Slot ${sc.slot}</strong> <span class="muted">(S₀=${sc.initial})</span></span>
-                  <span class="mono" style="font-size:13px; color:var(--purple-stroke)">pre-state @ tx#${data.query_tx} = <strong>${sc.prestate_at_query}</strong></span>
+                  <span class="mono" style="font-size:13px;"><strong>Slot ${esc(sc.slot)}</strong> <span class="muted">(S₀=${esc(sc.initial)})</span></span>
+                  <span class="mono" style="font-size:13px; color:var(--purple-stroke)">pre-state @ tx#${esc(data.query_tx)} = <strong>${esc(sc.prestate_at_query)}</strong></span>
                 </div>
                 <div class="chip-row">
-                  <span class="chip ${sc.preceding_tx === null ? 'winner' : ''}">S₀: ${sc.initial}</span>
+                  <span class="chip ${sc.preceding_tx === null ? 'winner' : ''}">S₀: ${esc(sc.initial)}</span>
                   ${sc.changes.map(c => {
                     const cls = c.index === sc.preceding_tx ? 'winner' : (c.index >= data.query_tx ? 'future' : '');
-                    return `<span class="chip ${cls}">tx#${c.index} → ${c.value}</span>`;
+                    return `<span class="chip ${cls}">tx#${esc(c.index)} → ${esc(c.value)}</span>`;
                   }).join('')}
                 </div>
               </div>
@@ -1225,6 +1237,10 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
 
       const currentHit = flatSlots.find(s => s.key === selectedSlotKey) || flatSlots[0];
       if (currentHit) renderBinarySearchTrace(currentHit.label, currentHit.sc, data.query_tx);
+    } catch (err) {
+      document.getElementById('verdict-box').className = 'verdict-banner err';
+      document.getElementById('verdict-title').textContent = 'Request failed';
+      document.getElementById('verdict-sub').textContent = err.message;
     } finally {
       btn.disabled = false;
     }
@@ -1243,18 +1259,17 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
       const tx_count = Number(document.getElementById('bench-txs').value);
       const slots = Number(document.getElementById('bench-slots').value);
       const rounds = Number(document.getElementById('bench-rounds').value);
-      const res = await fetch('/api/benchmark', {
+      const data = await fetchJson('/api/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tx_count, slots, rounds })
       });
-      const data = await res.json();
       const maxMs = Math.max(data.seq_ms, ...data.runs.map(r => r.ms));
       const best = data.runs[data.runs.length - 1];
 
       const callout = document.getElementById('bench-callout');
       callout.style.display = 'inline-block';
-      callout.textContent = `★ ${best.speedup.toFixed(2)}x speedup on ${best.threads} threads!`;
+      callout.textContent = `${best.speedup.toFixed(2)}x on ${best.threads} threads (this machine, this run)`;
 
       const rows = [
         `<div class="bar-row">
@@ -1272,10 +1287,13 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
       ];
       document.getElementById('bench-bars').innerHTML = `
         <div class="mono muted" style="font-size:12.5px; margin-bottom:16px;">
-          ${data.tx_count} txs · ${data.slots} contested slots · ${data.rounds} EVM rounds/tx · verified root <strong>${data.seq_root}</strong>
+          ${esc(data.tx_count)} txs · ${esc(data.slots)} contested slots · ${esc(data.rounds)} EVM rounds/tx · state root <strong>${esc(data.seq_root)}</strong>
         </div>
         ${rows.join('')}
+        <div class="muted" style="font-size:13px; margin-top:12px;">Timings include single-threaded work (state root, BAL encoding and hashing), vary from run to run, and depend on your CPU. This workload is deliberately compute-heavy; on blocks of plain transfers the parallel path is no faster.</div>
       `;
+    } catch (err) {
+      document.getElementById('bench-bars').textContent = 'Benchmark failed: ' + err.message;
     } finally {
       btn.disabled = false;
     }
@@ -1294,8 +1312,7 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
     status.textContent = 'Checking with AnTT kernel…';
     out.textContent = 'Invoking ./scripts/verify-proofs.sh (--no-cache)...';
     try {
-      const res = await fetch('/api/verify-proofs', { method: 'POST' });
-      const data = await res.json();
+      const data = await fetchJson('/api/verify-proofs', { method: 'POST' });
       out.textContent = data.output;
       proofState = data.ok ? 'ok' : 'err';
       drawProofDag(proofState);
@@ -1306,6 +1323,12 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
         status.className = 'stamp err';
         status.textContent = `✕ FAILED (exit ${data.exit_code})`;
       }
+    } catch (err) {
+      proofState = 'err';
+      drawProofDag(proofState);
+      status.className = 'stamp err';
+      status.textContent = '✕ request failed';
+      out.textContent = err.message;
     } finally {
       btn.disabled = false;
     }
@@ -1316,10 +1339,13 @@ Tip: Click "Run antt check --no-cache Live" above to type-check all 70 declarati
   async function loadSource(file) {
     document.querySelectorAll('.file-btn').forEach(b => b.classList.toggle('active', b.dataset.file === file));
     document.getElementById('source-code').textContent = 'Loading ' + file + '...';
-    const res = await fetch('/api/source?file=' + encodeURIComponent(file));
-    const data = await res.json();
-    document.getElementById('source-path').textContent = data.path || file;
-    document.getElementById('source-code').textContent = data.content || data.error;
+    try {
+      const data = await fetchJson('/api/source?file=' + encodeURIComponent(file));
+      document.getElementById('source-path').textContent = data.path || file;
+      document.getElementById('source-code').textContent = data.content;
+    } catch (err) {
+      document.getElementById('source-code').textContent = 'Could not load ' + file + ': ' + err.message;
+    }
   }
   document.querySelectorAll('.file-btn').forEach(b => b.addEventListener('click', () => loadSource(b.dataset.file)));
 

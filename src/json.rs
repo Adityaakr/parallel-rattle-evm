@@ -1,4 +1,9 @@
 //! Strict zero-dependency recursive-descent JSON parser for hardened HTTP/API input handling.
+//!
+//! Supports objects, arrays, strings (with all JSON escapes, including `\uXXXX`
+//! and surrogate pairs), `true`/`false`/`null` and non-negative integers that fit
+//! in `u64`. Fractions, exponents and negative numbers are rejected. Nesting is
+//! limited to 32 levels so hostile input cannot exhaust the stack.
 
 use std::collections::BTreeMap;
 
@@ -23,6 +28,13 @@ impl JsonValue {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(items) => Some(items),
             _ => None,
         }
     }
@@ -102,32 +114,69 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_hex4(&mut self) -> Result<u32, JsonError> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or(JsonError::UnexpectedEof)?;
+        let text = std::str::from_utf8(digits).map_err(|_| JsonError::InvalidEscape(self.pos))?;
+        let v = u32::from_str_radix(text, 16).map_err(|_| JsonError::InvalidEscape(self.pos))?;
+        self.pos += 4;
+        Ok(v)
+    }
+
     fn parse_string(&mut self) -> Result<String, JsonError> {
         if self.peek() != Some(b'"') {
             return Err(JsonError::UnexpectedEof);
         }
         self.pos += 1;
-        let mut out = String::new();
+        // Collect raw bytes so multi-byte UTF-8 sequences survive intact
+        // (the input is a `&str`, so unescaped bytes are already valid UTF-8).
+        let mut out: Vec<u8> = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    return String::from_utf8(out).map_err(|_| JsonError::InvalidEscape(self.pos));
+                }
                 b'\\' => {
                     let esc = *self.bytes.get(self.pos).ok_or(JsonError::UnexpectedEof)?;
                     self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let hi = self.parse_hex4()?;
+                            let code = if (0xd800..0xdc00).contains(&hi) {
+                                // High surrogate: a `\uDC00`..`\uDFFF` low surrogate must follow.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(JsonError::InvalidEscape(self.pos));
+                                }
+                                self.pos += 2;
+                                let lo = self.parse_hex4()?;
+                                if !(0xdc00..0xe000).contains(&lo) {
+                                    return Err(JsonError::InvalidEscape(self.pos));
+                                }
+                                0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+                            } else {
+                                hi
+                            };
+                            char::from_u32(code).ok_or(JsonError::InvalidEscape(self.pos))?
+                        }
                         _ => return Err(JsonError::InvalidEscape(self.pos)),
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
                 c if c < 0x20 => return Err(JsonError::UnexpectedChar(c as char, self.pos - 1)),
-                c => out.push(c as char),
+                c => out.push(c),
             }
         }
         Err(JsonError::UnexpectedEof)

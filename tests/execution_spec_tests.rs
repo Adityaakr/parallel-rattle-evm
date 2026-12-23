@@ -534,7 +534,7 @@ fn evm_semantics_u256_jumpdest_keccak_tstore_staticcall_delegatecall_logs() {
         gas_price: U256::from_u64(1),
         data: vec![],
     };
-    let seq = execute_block_sequential(&s0, &env, &[dc_tx.clone()]).unwrap();
+    let seq = execute_block_sequential(&s0, &env, std::slice::from_ref(&dc_tx)).unwrap();
     let par = execute_block_parallel(&s0, &env, &[dc_tx], &seq.bal, 2).unwrap();
     assert_eq!(seq.state_root, par.state_root);
     assert_eq!(

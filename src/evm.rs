@@ -1,16 +1,22 @@
-//! Deterministic Ethereum EVM executor with exact EIP-7928 access tracking.
+//! Prototype Ethereum EVM executor with exact EIP-7928 access tracking.
 //!
-//! Features full 256-bit `U256` execution semantics:
-//! - Strict separation of **intrinsic transaction validity** (`Err(InvalidTransactionError)`,
-//!   invalidating the block) vs **runtime execution reverts** (`Ok` with `receipt.success = false`)
-//! - EIP-2028 calldata intrinsic gas & EIP-1559 base fee / priority fee accounting
-//! - EIP-2929 warm/cold storage & account access gas accounting
-//! - EIP-1153 transient storage (`TLOAD`/`TSTORE`, tx-scoped & reverted on `REVERT`)
-//! - EIP-3855 `PUSH0` + `PUSH1..PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, 1024 stack limit
-//! - Byte-addressed EVM memory (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`) with quadratic gas
+//! This is a **prototype subset** of the EVM, written to exercise the EIP-7928
+//! parallel-validation pipeline. It is not a complete or consensus-correct EVM:
+//! several Cancun opcodes, all precompiles, gas refunds and some gas rules are
+//! missing (see `docs/audit.md` and the README's "Known limits"). What it does have:
+//!
+//! - 256-bit `U256` arithmetic, comparison, bitwise and shift opcodes
+//! - Separation of **intrinsic transaction validity** (`Err(InvalidTransactionError)`,
+//!   invalidating the block) from **runtime failures** (`Ok` with `receipt.success = false`)
+//! - EIP-2028 calldata intrinsic gas and EIP-1559-style base fee / priority fee accounting
+//! - EIP-2929 warm/cold storage and account access costs (warm sets are not reverted)
+//! - EIP-1153 transient storage (`TLOAD`/`TSTORE`, transaction-scoped, reverted on failure)
+//! - `PUSH0`..`PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, 1024-item stack limit
+//! - Byte-addressed memory (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`) with quadratic gas
 //! - `KECCAK256`, `LOG0..LOG4`, `CALL`, `DELEGATECALL`, `STATICCALL` (with write protection)
-//! - Yellow Paper `CREATE` address derivation (`keccak256(rlp([sender, nonce]))[12..32]`)
-//! - Real `JUMPDEST` validity analysis (skipping `PUSH1..PUSH32` immediate data bytes)
+//! - Contract creation by transaction only (no `CREATE`/`CREATE2` opcodes), with the
+//!   Yellow Paper address formula `keccak256(rlp([sender, nonce]))[12..32]`
+//! - `JUMPDEST` analysis that skips `PUSH1..PUSH32` immediate bytes
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,7 +174,16 @@ const COLD_ACCOUNT_ACCESS_GAS: u64 = 2_600;
 const SSTORE_SET_GAS: u64 = 20_000;
 const SSTORE_RESET_GAS: u64 = 2_900;
 const MAX_STACK_DEPTH: usize = 1024;
+/// Nested-call limit. Ethereum allows 1024; this prototype stops at 64 because each
+/// nested frame is a native recursion of `run_frame` (see `EVM_THREAD_STACK_BYTES`).
 const MAX_CALL_DEPTH: usize = 64;
+
+/// Stack size for any thread that runs [`execute_tx`]. Unoptimised (debug) builds use
+/// roughly 50 KiB of native stack per nested EVM call, so `MAX_CALL_DEPTH` frames need
+/// about 3 MiB, more than the 2 MiB that `std::thread::spawn` gives by default. A stack
+/// overflow aborts the process, so the parallel executor and the web server spawn their
+/// threads with this size.
+pub const EVM_THREAD_STACK_BYTES: usize = 16 << 20;
 
 /// Compute EIP-2028 intrinsic gas for a transaction.
 pub fn intrinsic_gas(tx: &Transaction) -> u64 {
@@ -200,14 +215,25 @@ pub fn create_address(sender: Address, nonce: u64) -> Address {
     Address(addr)
 }
 
+/// One undo record: the value a staged map held for a key before a write.
+///
+/// `None` means the key was absent (so undoing removes it again).
+enum JournalEntry {
+    Balance(Address, Option<Word>),
+    Nonce(Address, Option<u64>),
+    Code(Address, Option<Vec<u8>>),
+    Storage((Address, SlotKey), Option<Word>),
+    Transient((Address, SlotKey), Option<Word>),
+}
+
 /// Snapshot of revertible state inside a transaction or nested sub-call.
-#[derive(Clone)]
+///
+/// Taking a snapshot is O(1): it records the journal and log lengths. Reverting
+/// undoes only the writes made since then. (An earlier version cloned every staged
+/// map on every CALL, which made a block of nested calls quadratic in its writes.)
+#[derive(Clone, Copy)]
 struct OverlaySnapshot {
-    staged_balances: BTreeMap<Address, Word>,
-    staged_nonces: BTreeMap<Address, u64>,
-    staged_code: BTreeMap<Address, Vec<u8>>,
-    staged_storage: BTreeMap<(Address, SlotKey), Word>,
-    transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    journal_len: usize,
     logs_len: usize,
 }
 
@@ -220,6 +246,7 @@ struct TxOverlay<'a, S: StateReader> {
     staged_code: BTreeMap<Address, Vec<u8>>,
     staged_storage: BTreeMap<(Address, SlotKey), Word>,
     transient_storage: BTreeMap<(Address, SlotKey), Word>,
+    journal: Vec<JournalEntry>,
     warm_accounts: BTreeSet<Address>,
     warm_slots: BTreeSet<(Address, SlotKey)>,
     logs: Vec<Log>,
@@ -235,6 +262,7 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
             staged_code: BTreeMap::new(),
             staged_storage: BTreeMap::new(),
             transient_storage: BTreeMap::new(),
+            journal: Vec::new(),
             warm_accounts: BTreeSet::new(),
             warm_slots: BTreeSet::new(),
             logs: Vec::new(),
@@ -243,21 +271,34 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
 
     fn snapshot(&self) -> OverlaySnapshot {
         OverlaySnapshot {
-            staged_balances: self.staged_balances.clone(),
-            staged_nonces: self.staged_nonces.clone(),
-            staged_code: self.staged_code.clone(),
-            staged_storage: self.staged_storage.clone(),
-            transient_storage: self.transient_storage.clone(),
+            journal_len: self.journal.len(),
             logs_len: self.logs.len(),
         }
     }
 
     fn revert_to(&mut self, snap: OverlaySnapshot) {
-        self.staged_balances = snap.staged_balances;
-        self.staged_nonces = snap.staged_nonces;
-        self.staged_code = snap.staged_code;
-        self.staged_storage = snap.staged_storage;
-        self.transient_storage = snap.transient_storage;
+        fn restore<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, prev: Option<V>) {
+            match prev {
+                Some(v) => {
+                    map.insert(key, v);
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+        while self.journal.len() > snap.journal_len {
+            match self.journal.pop() {
+                Some(JournalEntry::Balance(k, prev)) => restore(&mut self.staged_balances, k, prev),
+                Some(JournalEntry::Nonce(k, prev)) => restore(&mut self.staged_nonces, k, prev),
+                Some(JournalEntry::Code(k, prev)) => restore(&mut self.staged_code, k, prev),
+                Some(JournalEntry::Storage(k, prev)) => restore(&mut self.staged_storage, k, prev),
+                Some(JournalEntry::Transient(k, prev)) => {
+                    restore(&mut self.transient_storage, k, prev)
+                }
+                None => break,
+            }
+        }
         self.logs.truncate(snap.logs_len);
     }
 
@@ -312,23 +353,32 @@ impl<'a, S: StateReader> TxOverlay<'a, S> {
 
     fn write_balance(&mut self, addr: Address, val: Word) {
         self.trace.accounts_read.insert(addr);
-        self.staged_balances.insert(addr, val);
+        let prev = self.staged_balances.insert(addr, val);
+        self.journal.push(JournalEntry::Balance(addr, prev));
     }
 
     fn write_nonce(&mut self, addr: Address, val: u64) {
         self.trace.accounts_read.insert(addr);
-        self.staged_nonces.insert(addr, val);
+        let prev = self.staged_nonces.insert(addr, val);
+        self.journal.push(JournalEntry::Nonce(addr, prev));
     }
 
     fn write_code(&mut self, addr: Address, code: Vec<u8>) {
         self.trace.accounts_read.insert(addr);
-        self.staged_code.insert(addr, code);
+        let prev = self.staged_code.insert(addr, code);
+        self.journal.push(JournalEntry::Code(addr, prev));
     }
 
     fn write_storage(&mut self, addr: Address, slot: SlotKey, val: Word) {
         self.trace.accounts_read.insert(addr);
         self.trace.storage_reads.insert((addr, slot));
-        self.staged_storage.insert((addr, slot), val);
+        let prev = self.staged_storage.insert((addr, slot), val);
+        self.journal.push(JournalEntry::Storage((addr, slot), prev));
+    }
+
+    fn write_transient(&mut self, addr: Address, slot: SlotKey, val: Word) {
+        let prev = self.transient_storage.insert((addr, slot), val);
+        self.journal.push(JournalEntry::Transient((addr, slot), prev));
     }
 
     fn into_trace_and_logs(mut self) -> (TxAccessTrace, Vec<Log>) {
@@ -402,6 +452,21 @@ fn ensure_memory(mem: &mut Vec<u8>, offset: usize, size: usize) -> Option<u64> {
     }
 }
 
+/// Borrow `len` bytes of memory at `offset`.
+///
+/// A zero-length access never touches memory (and never expands it), so its
+/// offset may point anywhere, including far past the end. Solidity emits such
+/// accesses routinely, e.g. `to.call{value: v}("")` passes `argsOffset = 0x80,
+/// argsSize = 0` with empty memory. Callers must have run `ensure_memory` for
+/// non-zero lengths first.
+fn mem_slice(memory: &[u8], offset: usize, len: usize) -> &[u8] {
+    if len == 0 {
+        &[]
+    } else {
+        &memory[offset..offset + len]
+    }
+}
+
 struct CallFrame<'a> {
     address: Address,
     caller: Address,
@@ -423,6 +488,9 @@ struct FrameResult {
 
 /// Execute a single Ethereum transaction deterministically against any `StateReader`.
 ///
+/// Run it on a thread with at least [`EVM_THREAD_STACK_BYTES`] of stack (the main
+/// thread's 8 MiB is also enough): deeply nested calls recurse natively.
+///
 /// Returns `Err(InvalidTransactionError)` if intrinsic transaction validation fails
 /// (nonce mismatch, `gas_price < base_fee`, `gas_limit < intrinsic_gas`, or insufficient
 /// balance). Runtime failures (`REVERT`, OOG, invalid opcode/jump) return `Ok` with
@@ -441,6 +509,9 @@ pub fn execute_tx<S: StateReader>(
     }
 
     let sender_nonce = overlay.read_nonce(tx.sender);
+    if sender_nonce == u64::MAX {
+        return Err(InvalidTransactionError::NonceMaxValue { tx_index });
+    }
     if tx.nonce != sender_nonce {
         return Err(InvalidTransactionError::NonceMismatch {
             tx_index,
@@ -863,7 +934,7 @@ fn run_frame<S: StateReader>(
                 let words = (len as u64).div_ceil(32);
                 charge!(30u64.saturating_add(6u64.saturating_mul(words)));
                 mem_expand!(off, len);
-                let h = keccak256(&memory[off..off + len]);
+                let h = keccak256(mem_slice(&memory, off, len));
                 push!(U256::from_be_bytes(h.0));
             }
             op::ADDRESS => {
@@ -894,9 +965,9 @@ fn run_frame<S: StateReader>(
                 let mut word = [0u8; 32];
                 if off_u.fits_usize() {
                     let off = off_u.as_usize();
-                    for i in 0..32 {
+                    for (i, w) in word.iter_mut().enumerate() {
                         if let Some(&b) = frame.calldata.get(off.saturating_add(i)) {
-                            word[i] = b;
+                            *w = b;
                         }
                     }
                 }
@@ -976,7 +1047,9 @@ fn run_frame<S: StateReader>(
                 }
                 charge!(3u64.saturating_add(3u64.saturating_mul((len as u64).div_ceil(32))));
                 mem_expand!(d, len);
-                memory[d..d + len].copy_from_slice(&last_returndata[s..s + len]);
+                if len > 0 {
+                    memory[d..d + len].copy_from_slice(&last_returndata[s..s + len]);
+                }
             }
             op::EXTCODEHASH => {
                 let addr = Address::from_u256(pop!());
@@ -1104,7 +1177,7 @@ fn run_frame<S: StateReader>(
                 charge!(100);
                 let slot = SlotKey::from_u256(pop!());
                 let val = pop!();
-                overlay.transient_storage.insert((frame.address, slot), val);
+                overlay.write_transient(frame.address, slot, val);
             }
             op::JUMP => {
                 charge!(8);
@@ -1198,7 +1271,7 @@ fn run_frame<S: StateReader>(
                 overlay.logs.push(Log {
                     address: frame.address,
                     topics,
-                    data: memory[off..off + len].to_vec(),
+                    data: mem_slice(&memory, off, len).to_vec(),
                 });
             }
             op::CALL | op::DELEGATECALL | op::STATICCALL => {
@@ -1250,7 +1323,7 @@ fn run_frame<S: StateReader>(
                     continue;
                 }
 
-                let sub_args = memory[ao..ao + al].to_vec();
+                let sub_args = mem_slice(&memory, ao, al).to_vec();
                 let snap = overlay.snapshot();
 
                 if opcode == op::CALL && !call_value.is_zero() {
@@ -1326,7 +1399,7 @@ fn run_frame<S: StateReader>(
                 return FrameResult {
                     success: true,
                     gas_used,
-                    return_data: memory[off..off + len].to_vec(),
+                    return_data: mem_slice(&memory, off, len).to_vec(),
                     revert_reason: None,
                 };
             }
@@ -1341,7 +1414,7 @@ fn run_frame<S: StateReader>(
                 return FrameResult {
                     success: false,
                     gas_used,
-                    return_data: memory[off..off + len].to_vec(),
+                    return_data: mem_slice(&memory, off, len).to_vec(),
                     revert_reason: Some("execution reverted".to_string()),
                 };
             }

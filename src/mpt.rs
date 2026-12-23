@@ -5,13 +5,14 @@
 //! - 17-element branch nodes + 32-byte embedding threshold
 //! - Secure state trie (`keccak256(address) -> rlp([nonce, balance, storage_root, code_hash])`)
 //! - Secure storage trie (`keccak256(slot) -> rlp(value)`)
-//! - Receipts trie (`rlp(index) -> rlp([status, cumulative_gas, logs])`)
+//! - Receipts trie (`rlp(index) -> rlp([status, cumulative_gas, logs_bloom, logs])`), using
+//!   the legacy (type-0) receipt encoding, the only transaction type this engine models
 
 use std::collections::BTreeMap;
 
 use crate::crypto::{keccak256, Hash256};
 use crate::encoding::{rlp_encode_bytes, rlp_encode_list, rlp_encode_u64, rlp_encode_u256};
-use crate::types::{SlotKey, TxReceipt, WorldState};
+use crate::types::{Log, SlotKey, TxReceipt, WorldState};
 use crate::u256::U256;
 
 fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
@@ -207,8 +208,66 @@ pub fn state_trie_root(state: &WorldState) -> Hash256 {
     secure_mpt_root(&entries)
 }
 
+/// Set the three bloom bits for one item (an address or a topic).
+///
+/// Yellow Paper section 4.4.1, `M3:2048`: take `keccak256(item)`; each of its first three
+/// byte pairs gives an 11-bit index `b`; set bit `b` of the 2048-bit filter, counting from
+/// the least significant bit of the big-endian 256-byte array.
+pub fn bloom_add(bloom: &mut [u8; 256], item: &[u8]) {
+    let h = keccak256(item);
+    for i in [0usize, 2, 4] {
+        let bit = ((usize::from(h.0[i]) << 8) | usize::from(h.0[i + 1])) & 2047;
+        bloom[255 - bit / 8] |= 1 << (bit % 8);
+    }
+}
+
+/// The 256-byte logs bloom of a receipt: every log's address and every topic.
+pub fn logs_bloom(logs: &[Log]) -> [u8; 256] {
+    let mut bloom = [0u8; 256];
+    for log in logs {
+        bloom_add(&mut bloom, &log.address.0);
+        for topic in &log.topics {
+            bloom_add(&mut bloom, &topic.0);
+        }
+    }
+    bloom
+}
+
+/// RLP of a log list: `rlp([[address, [topic, ...], data], ...])`.
+///
+/// `keccak256` of this is the `logs` hash that official Ethereum state tests check.
+pub fn encode_logs(logs: &[Log]) -> Vec<u8> {
+    let mut logs_payload = Vec::new();
+    for log in logs {
+        let mut topics_payload = Vec::new();
+        for topic in &log.topics {
+            rlp_encode_bytes(&topic.0, &mut topics_payload);
+        }
+        let mut log_fields = Vec::new();
+        rlp_encode_bytes(&log.address.0, &mut log_fields);
+        rlp_encode_list(&topics_payload, &mut log_fields);
+        rlp_encode_bytes(&log.data, &mut log_fields);
+        rlp_encode_list(&log_fields, &mut logs_payload);
+    }
+    let mut out = Vec::new();
+    rlp_encode_list(&logs_payload, &mut out);
+    out
+}
+
+/// RLP of one legacy receipt: `rlp([status, cumulative_gas_used, logs_bloom, logs])`.
+pub fn encode_receipt(success: bool, cumulative_gas: u64, logs: &[Log]) -> Vec<u8> {
+    let mut rec_fields = Vec::new();
+    rlp_encode_u64(u64::from(success), &mut rec_fields);
+    rlp_encode_u64(cumulative_gas, &mut rec_fields);
+    rlp_encode_bytes(&logs_bloom(logs), &mut rec_fields);
+    rec_fields.extend_from_slice(&encode_logs(logs));
+    let mut rec_rlp = Vec::new();
+    rlp_encode_list(&rec_fields, &mut rec_rlp);
+    rec_rlp
+}
+
 /// Compute the Ethereum receipts trie root over ordered block receipts:
-/// `mpt_root(rlp(i) -> rlp([status, cumulative_gas_used, logs]))`.
+/// `mpt_root(rlp(i) -> rlp([status, cumulative_gas_used, logs_bloom, logs]))`.
 pub fn receipts_trie_root(receipts: &[TxReceipt]) -> Hash256 {
     let mut cumulative_gas: u64 = 0;
     let mut entries = Vec::with_capacity(receipts.len());
@@ -217,28 +276,7 @@ pub fn receipts_trie_root(receipts: &[TxReceipt]) -> Hash256 {
         cumulative_gas = cumulative_gas.saturating_add(r.gas_used);
         let mut key = Vec::new();
         rlp_encode_u64(i as u64, &mut key);
-
-        let mut logs_payload = Vec::new();
-        for log in &r.logs {
-            let mut topics_payload = Vec::new();
-            for topic in &log.topics {
-                rlp_encode_bytes(&topic.0, &mut topics_payload);
-            }
-            let mut log_fields = Vec::new();
-            rlp_encode_bytes(&log.address.0, &mut log_fields);
-            rlp_encode_list(&topics_payload, &mut log_fields);
-            rlp_encode_bytes(&log.data, &mut log_fields);
-            rlp_encode_list(&log_fields, &mut logs_payload);
-        }
-
-        let mut rec_fields = Vec::new();
-        rlp_encode_u64(u64::from(r.success), &mut rec_fields);
-        rlp_encode_u64(cumulative_gas, &mut rec_fields);
-        rlp_encode_list(&logs_payload, &mut rec_fields);
-        let mut rec_rlp = Vec::new();
-        rlp_encode_list(&rec_fields, &mut rec_rlp);
-
-        entries.push((key, rec_rlp));
+        entries.push((key, encode_receipt(r.success, cumulative_gas, &r.logs)));
     }
 
     mpt_root(&entries)

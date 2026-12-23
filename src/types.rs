@@ -265,6 +265,10 @@ pub enum InvalidTransactionError {
     UpfrontCostOverflow {
         tx_index: BlockAccessIndex,
     },
+    /// EIP-2681: a sender whose nonce is already `2^64 - 1` cannot send another transaction.
+    NonceMaxValue {
+        tx_index: BlockAccessIndex,
+    },
 }
 
 /// Complete state-diff and read footprint produced by executing a single transaction or system call.
