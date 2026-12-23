@@ -44,8 +44,8 @@
     <text x="0" y="172" class="item-t">4. System calls serialized at block boundaries</text>
     <text x="16" y="190" class="item-s">EIP-4788 / EIP-4895 wait before &amp; after tx loop</text>
 
-    <text x="0" y="224" class="item-t">5. Heavy dependency tree &amp; unverified LLVM backend</text>
-    <text x="16" y="242" class="item-s">Dozens of crates; no proof down to machine code</text>
+    <text x="0" y="224" class="item-t">5. Large dependency trees</text>
+    <text x="16" y="242" class="item-s">Dozens of crates to audit and keep up to date</text>
 
     <text x="0" y="276" class="item-t">6. Static CLI logs only</text>
     <text x="16" y="294" class="item-s">Hard to inspect pre-state reconstruction or BAL attacks</text>
@@ -63,20 +63,20 @@
   <text x="890" y="100" text-anchor="middle" class="col-h" style="fill:#047857;">✓ parallel-rattle-evm (EIP-7928 + Rattle / AnTT)</text>
 
   <g transform="translate(648, 132)">
-    <text x="0" y="16" class="item-t" style="fill:#065f46;">✓ 1. Machine-checked universal proof (57/57 AnTT)</text>
-    <text x="18" y="34" class="item-s">Proved for ALL blocks &amp; ANY deterministic EVM (0 holes, 0 axioms)</text>
+    <text x="0" y="16" class="item-t" style="fill:#065f46;">✓ 1. Machine-checked proof of the method (70/70)</text>
+    <text x="18" y="34" class="item-s">Any block, any deterministic EVM; proves the method, not this code</text>
 
     <text x="0" y="68" class="item-t" style="fill:#065f46;">✓ 2. Zero-rollback parallelism even on hot slots</text>
     <text x="18" y="86" class="item-s">EIP-7928 BAL pre-state lets RAW/WAR/WAW txs run concurrently</text>
 
     <text x="0" y="120" class="item-t" style="fill:#065f46;">✓ 3. O(log m) binary search proved + O(1) cursor</text>
-    <text x="18" y="138" class="item-s">BinarySearch.antt proves bsearch ≡ spec; Rattle drops bounds checks</text>
+    <text x="18" y="138" class="item-s">BinarySearch.antt proves the search ≡ its linear spec</text>
 
     <text x="0" y="172" class="item-t" style="fill:#065f46;">✓ 4. Full 3-phase 0..n+1 lifecycle runs in parallel</text>
     <text x="18" y="190" class="item-s">Index 0 (EIP-4788/2935) &amp; n+1 (withdrawals) proved in Lifecycle.antt</text>
 
-    <text x="0" y="224" class="item-t" style="fill:#065f46;">✓ 5. Zero-dep Keccak/RLP/SSZ + Rattle x86-64 ELF path</text>
-    <text x="18" y="242" class="item-s">0 external crates; Bazel rattle_binary emits verified Linux ELF</text>
+    <text x="0" y="224" class="item-t" style="fill:#065f46;">✓ 5. Zero-dependency Keccak / RLP / SSZ / MPT</text>
+    <text x="18" y="242" class="item-s">0 external crates; Rattle ELF build is experimental</text>
 
     <text x="0" y="276" class="item-t" style="fill:#065f46;">✓ 6. Live Excalidraw lab wired to real AnTT kernel</text>
     <text x="18" y="294" class="item-s">Inject 6 BAL attacks, trace bsearch, run antt check in browser</text>

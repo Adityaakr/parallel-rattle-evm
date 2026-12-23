@@ -1,4 +1,4 @@
-//! Verified EIP-7928 ordered access-list preceding-change lookup in Rattle.
+//! EIP-7928 ordered access-list preceding-change lookup in Rattle (contracts written, not yet checked by the Rattle compiler).
 //!
 //! Contracts target the machine-checked AnTT specifications in `proofs/src/Accesses.antt`
 //! and `proofs/src/BinarySearch.antt`.

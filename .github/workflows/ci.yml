@@ -54,11 +54,6 @@ jobs:
           git init -q ../rattle
           git -C ../rattle fetch -q --depth 1 https://github.com/anthropics/rattle.git "$RATTLE_REV"
           git -C ../rattle checkout -q --detach FETCH_HEAD
-      - name: Cache the AnTT build
-        uses: actions/cache@v4
-        with:
-          path: ../rattle/antt/target
-          key: antt-${{ runner.os }}-${{ env.RATTLE_REV }}
       - name: Build the AnTT proof checker
         working-directory: ../rattle/antt
         run: cargo build -p antt
