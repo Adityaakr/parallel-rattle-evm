@@ -311,7 +311,7 @@ For the **method**, `Together.antt` and `Validation.antt` machine-check this arg
 
 ![Machine-checked AnTT proof chain](docs/diagrams/antt-proof-chain.svg)
 
-Every declaration below is checked by AnTT's kernel (`antt check --no-cache`) with **zero holes** and **zero axioms**. CI re-checks all 70 on every push with a pinned checker version.
+Every declaration below is checked by AnTT's kernel (`antt check --no-cache`) with **zero holes** and **zero axioms**. CI re-checks all 70 on every pull request and every push to `main`, with a pinned checker version.
 
 | Module | Decls | Key theorems | What it establishes |
 |---|---:|---|---|
